@@ -1,0 +1,57 @@
+# Dependencies
+node_modules/
+
+# Environment variables. Expo also writes .env.development / .env.production.
+# Keep tracked examples.
+.env
+.env.*
+!.env.example
+!.env.*.example
+
+# Build output
+dist/
+build/
+
+# Expo
+.expo/
+*.tsbuildinfo
+
+# Android / iOS native projects (expo prebuild / EAS, not checked in).
+# Anchored so e2e/android Maestro fixtures are not ignored.
+/android/
+/ios/
+apps/mobile/android/
+apps/mobile/ios/
+
+# EAS local signing files (use EAS-managed credentials; never commit these)
+credentials.json
+*.jks
+*.keystore
+# Firebase/Google client configs. The Android copies under apps/mobile/android
+# are already ignored with that directory; these names also land at the app root.
+google-services.json
+GoogleService-Info.plist
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+npm-debug.log*
+
+# Editor
+.vscode/
+.idea/
+
+# Scratch / tooling output
+repomix-output.xml
+artifacts/
+
+# Claude Code per-user settings
+.claude/settings.local.json
+
+voice-score.md
+voice-score.json
+voice-score.md.tmp
+voice-score.json.tmp

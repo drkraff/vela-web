@@ -1,0 +1,1449 @@
+import { create } from "zustand";
+import {
+  api,
+  ApiError,
+  clearStoredTokens,
+  getStoredTokens,
+  mapServerQuoteToLocal,
+  registerUnauthorizedHandler,
+  setStoredTokens,
+} from "../api/client";
+import { clearAllLocalData, velaDb } from "../db/vela-db";
+import { buildDuplicateDraft, isFrozenStatus, quoteTotalCents } from "../domain/quote-logic";
+import type {
+  CatalogItem,
+  ContractorProfile,
+  Quote,
+  QuoteLineItem,
+  RateCardEntry,
+  SyncQueueItem,
+} from "../types/models";
+
+const PROFILE_KEY = "contractor_profile";
+const DEMO_KEY = "demo_mode";
+const RETRY_DELAYS_MS = [5_000, 15_000, 60_000, 300_000, 900_000];
+
+export function buildDemoSeedData(): {
+  contractor: ContractorProfile;
+  quotes: Quote[];
+  catalog: CatalogItem[];
+  rateCard: RateCardEntry[];
+} {
+  const now = Date.now();
+  const iso = (offsetMs: number) => new Date(now - offsetMs).toISOString();
+  const kitchenId = "room-kitchen";
+  const bathId = "room-bathroom";
+
+  const contractor: ContractorProfile = {
+    id: "demo-contractor",
+    email: "demo@vela.app",
+    phone: "(555) 010-9900",
+    displayName: "Vela Demo Plumbing",
+    trade: "plumbing",
+    hourlyRateCents: 9500,
+    markupPercent: 25,
+    countryCode: "US",
+    currencyCode: "USD",
+    unitSystem: "imperial",
+    vatPercent: 0,
+    onboardingCompleted: true,
+  };
+
+  const mariaLines: QuoteLineItem[] = [
+    {
+      id: "l-1",
+      clientId: "l-1",
+      name: "Kitchen faucet",
+      quantity: 1,
+      unitPriceCents: 18500,
+      unit: "each",
+      confidence: 0.96,
+      catalogItemId: "cat-1",
+      privateNote: null,
+      priceSource: "catalog",
+      quantitySource: "heard",
+      optionGroupId: null,
+      optionRole: null,
+      roomId: kitchenId,
+    },
+    {
+      id: "l-2",
+      clientId: "l-2",
+      name: "Garbage disposal swap",
+      quantity: 1,
+      unitPriceCents: 24000,
+      unit: "each",
+      confidence: 0.94,
+      catalogItemId: "cat-2",
+      privateNote: null,
+      priceSource: "learned",
+      quantitySource: "heard",
+      optionGroupId: null,
+      optionRole: null,
+      roomId: kitchenId,
+    },
+    {
+      id: "l-3",
+      clientId: "l-3",
+      name: "Shutoff valves",
+      quantity: 2,
+      unitPriceCents: null, // Unpriced demo item to showcase the missing-price flow!
+      unit: "each",
+      confidence: 0.91,
+      catalogItemId: null,
+      privateNote: null,
+      priceSource: "unknown",
+      quantitySource: "heard",
+      optionGroupId: null,
+      optionRole: null,
+      roomId: kitchenId,
+    },
+    {
+      id: "l-4",
+      clientId: "l-4",
+      name: "Toilet reset",
+      quantity: 1,
+      unitPriceCents: 12000,
+      unit: "each",
+      confidence: 0.74, // Triggers amber "Check qty" badge
+      catalogItemId: "cat-3",
+      privateNote: null,
+      priceSource: "catalog",
+      quantitySource: "defaulted",
+      optionGroupId: null,
+      optionRole: null,
+      roomId: bathId,
+    },
+    {
+      id: "l-5",
+      clientId: "l-5",
+      name: "Labor",
+      quantity: 3,
+      unitPriceCents: 9500,
+      unit: "hour",
+      confidence: 0.95,
+      catalogItemId: null,
+      privateNote: null,
+      priceSource: "computed",
+      quantitySource: "heard",
+      optionGroupId: null,
+      optionRole: null,
+      roomId: bathId,
+    },
+  ];
+
+  const quotes: Quote[] = [
+    {
+      localId: "demo-maria",
+      serverId: null,
+      clientKey: "demo-maria",
+      status: "draft_local",
+      customerName: "Maria Alvarez",
+      jobTitle: "Kitchen + bath rough-in",
+      customerPhone: "(555) 013-2044",
+      totalCents: quoteTotalCents(mariaLines),
+      createdAt: iso(1000 * 60 * 35),
+      updatedAt: iso(1000 * 60 * 10),
+      serverRevision: null,
+      sentAt: null,
+      voiceJobId: null,
+      isArchived: false,
+      privateNote: null,
+      clientSentence: "Includes standard brass shutoff fittings and haul-away of old unit.",
+      exclusions: "Drywall patching and painting not included.",
+      rooms: [
+        { id: kitchenId, name: "Kitchen", privateNote: null },
+        { id: bathId, name: "Bathroom", privateNote: null },
+      ],
+      lineItems: mariaLines,
+      photos: [],
+    },
+    {
+      localId: "demo-tom",
+      serverId: null,
+      clientKey: "demo-tom",
+      status: "sent",
+      customerName: "Tom Becker",
+      jobTitle: "Water heater swap",
+      customerPhone: "(555) 019-4812",
+      totalCents: 214000,
+      createdAt: iso(1000 * 60 * 60 * 24 * 5),
+      updatedAt: iso(1000 * 60 * 60 * 24 * 5),
+      serverRevision: null,
+      sentAt: iso(1000 * 60 * 60 * 24 * 5),
+      voiceJobId: null,
+      isArchived: false,
+      privateNote: "50 gal Rheem atmospheric vent",
+      clientSentence: "Includes expansion tank and haul-away of existing unit.",
+      exclusions: null,
+      rooms: [],
+      lineItems: [
+        {
+          id: "t-1",
+          clientId: "t-1",
+          name: "50 gal gas water heater swap",
+          quantity: 1,
+          unitPriceCents: 185500,
+          unit: "job",
+          confidence: 0.96,
+          catalogItemId: null,
+          privateNote: null,
+          priceSource: "spoken",
+          quantitySource: "heard",
+          optionGroupId: null,
+          optionRole: null,
+          roomId: null,
+        },
+        {
+          id: "t-2",
+          clientId: "t-2",
+          name: "Labor",
+          quantity: 3,
+          unitPriceCents: 9500,
+          unit: "hour",
+          confidence: 0.98,
+          catalogItemId: null,
+          privateNote: null,
+          priceSource: "computed",
+          quantitySource: "heard",
+          optionGroupId: null,
+          optionRole: null,
+          roomId: null,
+        },
+      ],
+      photos: [],
+      approvalUrl: `${window.location.origin}/q/demo-preview`,
+    },
+    {
+      localId: "demo-priya",
+      serverId: null,
+      clientKey: "demo-priya",
+      status: "approved",
+      customerName: "Priya Shah",
+      jobTitle: "Leaking hose bib",
+      customerPhone: "(555) 014-8821",
+      totalCents: 18500,
+      createdAt: iso(1000 * 60 * 60 * 24 * 2),
+      updatedAt: iso(1000 * 60 * 60 * 24 * 2),
+      serverRevision: null,
+      sentAt: iso(1000 * 60 * 60 * 24 * 2),
+      voiceJobId: null,
+      isArchived: false,
+      privateNote: null,
+      clientSentence: null,
+      exclusions: null,
+      rooms: [],
+      lineItems: [
+        {
+          id: "p-1",
+          clientId: "p-1",
+          name: "Frost-free hose bib replacement",
+          quantity: 1,
+          unitPriceCents: 18500,
+          unit: "each",
+          confidence: 0.95,
+          catalogItemId: null,
+          privateNote: null,
+          priceSource: "catalog",
+          quantitySource: "heard",
+          optionGroupId: null,
+          optionRole: null,
+          roomId: null,
+        },
+      ],
+      photos: [],
+    },
+    {
+      localId: "demo-okafor",
+      serverId: null,
+      clientKey: "demo-okafor",
+      status: "sent",
+      customerName: "D. Okafor",
+      jobTitle: "Garbage disposal",
+      customerPhone: "(555) 017-3390",
+      totalCents: 24000,
+      createdAt: iso(1000 * 60 * 60 * 24 * 4),
+      updatedAt: iso(1000 * 60 * 60 * 24 * 4),
+      serverRevision: null,
+      sentAt: iso(1000 * 60 * 60 * 24 * 4),
+      voiceJobId: null,
+      isArchived: false,
+      privateNote: null,
+      clientSentence: null,
+      exclusions: null,
+      rooms: [],
+      lineItems: [
+        {
+          id: "o-1",
+          clientId: "o-1",
+          name: "Garbage disposal swap",
+          quantity: 1,
+          unitPriceCents: 24000,
+          unit: "each",
+          confidence: 0.94,
+          catalogItemId: "cat-2",
+          privateNote: null,
+          priceSource: "learned",
+          quantitySource: "heard",
+          optionGroupId: null,
+          optionRole: null,
+          roomId: null,
+        },
+      ],
+      photos: [],
+    },
+  ];
+
+  const catalog: CatalogItem[] = [
+    {
+      id: "cat-1",
+      name: "Kitchen faucet",
+      unit: "each",
+      unitPriceCents: 18500,
+      category: "plumbing",
+      isArchived: false,
+      updatedAt: iso(1000 * 60 * 60 * 24),
+    },
+    {
+      id: "cat-2",
+      name: "Garbage disposal swap",
+      unit: "each",
+      unitPriceCents: 24000,
+      category: "plumbing",
+      isArchived: false,
+      updatedAt: iso(1000 * 60 * 60 * 24),
+    },
+    {
+      id: "cat-3",
+      name: "Toilet reset",
+      unit: "each",
+      unitPriceCents: 12000,
+      category: "plumbing",
+      isArchived: false,
+      updatedAt: iso(1000 * 60 * 60 * 24),
+    },
+    {
+      id: "cat-4",
+      name: "Shutoff valve (quarter-turn)",
+      unit: "each",
+      unitPriceCents: 3200,
+      category: "plumbing",
+      isArchived: false,
+      updatedAt: iso(1000 * 60 * 60 * 24),
+    },
+  ];
+
+  const rateCard: RateCardEntry[] = [
+    {
+      id: "rc-1",
+      name: "Garbage disposal swap",
+      unit: "each",
+      unitPriceCents: 24000,
+      trade: "plumbing",
+      useCount: 6,
+      source: "learned",
+      updatedAt: iso(1000 * 60 * 60 * 12),
+    },
+    {
+      id: "rc-2",
+      name: "Shutoff valves",
+      unit: "each",
+      unitPriceCents: 3200,
+      trade: "plumbing",
+      useCount: 9,
+      source: "imported",
+      updatedAt: iso(1000 * 60 * 60 * 48),
+    },
+  ];
+
+  return { contractor, quotes, catalog, rateCard };
+}
+
+interface VelaState {
+  booted: boolean;
+  authenticated: boolean;
+  demoMode: boolean;
+  isOnline: boolean;
+  syncing: boolean;
+  contractor: ContractorProfile | null;
+  quotes: Quote[];
+  catalog: CatalogItem[];
+  rateCard: RateCardEntry[];
+  syncQueue: SyncQueueItem[];
+  toast: string | null;
+
+  boot: () => Promise<void>;
+  setToast: (msg: string | null) => void;
+  login: (identifier: string, password: string) => Promise<void>;
+  register: (identifier: string, password: string, displayName?: string) => Promise<void>;
+  enterDemoMode: () => Promise<void>;
+  logout: () => Promise<void>;
+  saveContractorProfile: (patch: {
+    trade: string;
+    hourlyRateCents: number;
+    markupPercent?: number | null;
+    countryCode?: "US" | "IL";
+    currencyCode?: "USD" | "ILS";
+    unitSystem?: "imperial" | "metric";
+    vatPercent?: number;
+    displayName?: string | null;
+  }) => Promise<void>;
+  seedCatalog: (trade: string) => Promise<void>;
+
+  hydrateFromServer: () => Promise<void>;
+  processSyncQueue: () => Promise<void>;
+  retrySyncItem: (id: number) => Promise<void>;
+
+  createManualQuote: () => Promise<Quote>;
+  saveQuoteDraft: (quote: Quote, learnPrices?: QuoteLineItem[]) => Promise<void>;
+  archiveQuote: (localId: string, archived: boolean) => Promise<void>;
+  hardDeleteEmptyDraft: (localId: string) => Promise<void>;
+  duplicateQuote: (localId: string) => Promise<Quote | null>;
+  snoozeFollowUp: (localId: string) => Promise<void>;
+  dismissFollowUp: (localId: string) => Promise<void>;
+  mintApprovalLinkAndSend: (
+    localId: string,
+    opts: { customerPhone?: string | null; markSent?: boolean },
+  ) => Promise<{ approvalUrl: string | null }>;
+  markQuoteSent: (localId: string) => Promise<void>;
+
+  saveVoiceRecordingAndQueue: (
+    blob: Blob,
+    mime: string,
+    durationSec: number,
+  ) => Promise<Quote>;
+  retryVoiceUpload: (quoteLocalId: string) => Promise<void>;
+  pollVoiceJob: (quoteLocalId: string) => Promise<"processing" | "complete" | "failed">;
+  attachLocalPhoto: (
+    quoteLocalId: string,
+    file: File,
+    scope: { roomId?: string | null; lineClientId?: string | null },
+  ) => Promise<void>;
+  removeQuotePhoto: (quoteLocalId: string, photoClientId: string) => Promise<void>;
+
+  upsertCatalogItem: (item: {
+    id?: string;
+    name: string;
+    unit: string;
+    unitPriceCents: number;
+    category: string;
+  }) => Promise<void>;
+  archiveCatalogItem: (id: string, archived: boolean) => Promise<void>;
+  upsertRateCardItem: (name: string, unit: string, unitPriceCents: number) => Promise<void>;
+  deleteRateCardItem: (id: string) => Promise<void>;
+  importOldQuotesText: (text: string) => Promise<{ imported: number; skipped: string[] }>;
+}
+
+let syncSingleFlight: Promise<void> | null = null;
+
+function toPutBody(quote: Quote) {
+  return {
+    status: quote.status === "sent" ? "sent" : "draft_local",
+    customerPhone: quote.customerPhone,
+    customerName: quote.customerName,
+    jobTitle: quote.jobTitle,
+    privateNote: quote.privateNote,
+    clientSentence: quote.clientSentence,
+    exclusions: quote.exclusions,
+    rooms: quote.rooms,
+    totalCents: quoteTotalCents(quote.lineItems),
+    lineItems: quote.lineItems.map((l) => ({
+      name: l.name,
+      quantity: l.quantity,
+      unitPriceCents: l.unitPriceCents ?? 0,
+      unit: l.unit,
+      confidence: l.confidence,
+      catalogItemId: l.catalogItemId,
+      privateNote: l.privateNote,
+      priceSource: l.priceSource ?? undefined,
+      quantitySource: l.quantitySource ?? undefined,
+      optionGroupId: l.optionGroupId,
+      optionRole: l.optionRole,
+      roomId: l.roomId,
+      clientId: l.clientId,
+    })),
+  };
+}
+
+export const useVelaStore = create<VelaState>((set, get) => {
+  async function reloadFromDb() {
+    const [quotes, catalog, rateCard, syncQueue] = await Promise.all([
+      velaDb.quotes.orderBy("createdAt").reverse().toArray(),
+      velaDb.catalog.toArray(),
+      velaDb.rateCard.toArray(),
+      velaDb.syncQueue.toArray(),
+    ]);
+    set({ quotes, catalog, rateCard, syncQueue });
+  }
+
+  async function persistProfile(profile: ContractorProfile | null) {
+    if (profile) {
+      await velaDb.kv.put({ key: PROFILE_KEY, value: JSON.stringify(profile) });
+    } else {
+      await velaDb.kv.delete(PROFILE_KEY);
+    }
+    set({ contractor: profile });
+  }
+
+  async function enqueueSync(
+    entityType: SyncQueueItem["entityType"],
+    entityLocalId: string,
+    payload: unknown,
+  ) {
+    if (get().demoMode) return;
+    // Coalesce pending updates for the same entity
+    if (entityType === "quote_update") {
+      const existing = await velaDb.syncQueue
+        .where({ entityLocalId })
+        .filter((i) => i.entityType === "quote_update" && i.status === "pending")
+        .first();
+      if (existing?.id != null) {
+        await velaDb.syncQueue.update(existing.id, {
+          payloadJson: JSON.stringify(payload),
+          nextRetryAt: Date.now(),
+        });
+        await reloadFromDb();
+        return;
+      }
+    }
+    await velaDb.syncQueue.add({
+      entityType,
+      entityLocalId,
+      payloadJson: JSON.stringify(payload),
+      status: "pending",
+      attempts: 0,
+      nextRetryAt: Date.now(),
+      lastError: null,
+      createdAt: Date.now(),
+    });
+    await reloadFromDb();
+  }
+
+  return {
+    booted: false,
+    authenticated: false,
+    demoMode: false,
+    isOnline: typeof navigator !== "undefined" ? navigator.onLine : true,
+    syncing: false,
+    contractor: null,
+    quotes: [],
+    catalog: [],
+    rateCard: [],
+    syncQueue: [],
+    toast: null,
+
+    setToast: (msg) => set({ toast: msg }),
+
+    boot: async () => {
+      registerUnauthorizedHandler(() => {
+        void get().logout();
+      });
+
+      if (typeof window !== "undefined") {
+        window.addEventListener("online", () => {
+          set({ isOnline: true });
+          void get().processSyncQueue();
+        });
+        window.addEventListener("offline", () => {
+          set({ isOnline: false });
+        });
+      }
+
+      const [profileRow, demoRow] = await Promise.all([
+        velaDb.kv.get(PROFILE_KEY),
+        velaDb.kv.get(DEMO_KEY),
+      ]);
+      const { accessToken, refreshToken } = getStoredTokens();
+      const demoMode = demoRow?.value === "1";
+      const profile = profileRow
+        ? (JSON.parse(profileRow.value) as ContractorProfile)
+        : null;
+
+      await reloadFromDb();
+
+      const authenticated = Boolean(demoMode || (accessToken && refreshToken && profile));
+      set({
+        booted: true,
+        authenticated,
+        demoMode,
+        contractor: profile,
+      });
+
+      if (authenticated && !demoMode && navigator.onLine) {
+        void get().processSyncQueue().then(() => get().hydrateFromServer());
+      }
+    },
+
+    login: async (identifier, password) => {
+      const trimmed = identifier.trim();
+      const isEmail = trimmed.includes("@");
+      const res = await api.login(
+        isEmail ? { email: trimmed, password } : { phone: trimmed, password },
+      );
+      await clearAllLocalData();
+      setStoredTokens(res.accessToken, res.refreshToken);
+      const profile: ContractorProfile = {
+        ...res.contractor,
+        currencyCode: res.contractor.currencyCode || "USD",
+        unitSystem: res.contractor.unitSystem || "imperial",
+        vatPercent: res.contractor.vatPercent ?? 0,
+        onboardingCompleted: Boolean(res.contractor.trade),
+      };
+      await persistProfile(profile);
+      set({ authenticated: true, demoMode: false });
+      await get().hydrateFromServer();
+    },
+
+    register: async (identifier, password, displayName) => {
+      const trimmed = identifier.trim();
+      const isEmail = trimmed.includes("@");
+      const res = await api.register({
+        ...(isEmail ? { email: trimmed } : { phone: trimmed }),
+        password,
+        displayName: displayName?.trim() || undefined,
+      });
+      await clearAllLocalData();
+      setStoredTokens(res.accessToken, res.refreshToken);
+      const profile: ContractorProfile = {
+        ...res.contractor,
+        currencyCode: res.contractor.currencyCode || "USD",
+        unitSystem: res.contractor.unitSystem || "imperial",
+        vatPercent: res.contractor.vatPercent ?? 0,
+        onboardingCompleted: false,
+      };
+      await persistProfile(profile);
+      set({ authenticated: true, demoMode: false });
+    },
+
+    enterDemoMode: async () => {
+      await clearAllLocalData();
+      clearStoredTokens();
+      const seed = buildDemoSeedData();
+      await velaDb.kv.put({ key: DEMO_KEY, value: "1" });
+      await persistProfile(seed.contractor);
+      await velaDb.quotes.bulkPut(seed.quotes);
+      await velaDb.catalog.bulkPut(seed.catalog);
+      await velaDb.rateCard.bulkPut(seed.rateCard);
+      await reloadFromDb();
+      set({ authenticated: true, demoMode: true });
+    },
+
+    logout: async () => {
+      const { refreshToken } = getStoredTokens();
+      if (!get().demoMode) {
+        await api.logout(refreshToken);
+      }
+      clearStoredTokens();
+      await clearAllLocalData();
+      set({
+        authenticated: false,
+        demoMode: false,
+        contractor: null,
+        quotes: [],
+        catalog: [],
+        rateCard: [],
+        syncQueue: [],
+      });
+    },
+
+    saveContractorProfile: async (patch) => {
+      const current = get().contractor;
+      if (!current) return;
+      const next: ContractorProfile = {
+        ...current,
+        ...patch,
+        onboardingCompleted: true,
+      };
+      if (!get().demoMode) {
+        const res = await api.saveProfile({
+          trade: patch.trade,
+          hourlyRateCents: patch.hourlyRateCents,
+          markupPercent: patch.markupPercent,
+          countryCode: patch.countryCode ?? current.countryCode ?? "US",
+          currencyCode: patch.currencyCode ?? current.currencyCode,
+          unitSystem: patch.unitSystem ?? current.unitSystem,
+          vatPercent: patch.vatPercent ?? current.vatPercent,
+        });
+        await persistProfile({ ...next, ...res.contractor, onboardingCompleted: true });
+      } else {
+        await persistProfile(next);
+      }
+    },
+
+    seedCatalog: async (trade) => {
+      if (get().demoMode) return;
+      const res = await api.seedCatalog(trade);
+      if (Array.isArray(res.items)) {
+        const mapped: CatalogItem[] = res.items.map((item) => ({
+          id: item.id,
+          serverId: item.id,
+          name: item.name,
+          unit: item.unit,
+          unitPriceCents: item.unitPriceCents,
+          category: (item as unknown as { tradeCategory?: string }).tradeCategory ?? trade,
+          isArchived: Boolean(item.isArchived),
+          updatedAt: item.updatedAt ?? new Date().toISOString(),
+        }));
+        await velaDb.catalog.bulkPut(mapped);
+        await reloadFromDb();
+      }
+    },
+
+    hydrateFromServer: async () => {
+      if (get().demoMode || !navigator.onLine) return;
+      try {
+        const [activeRes, archivedRes, catRes, rateRes] = await Promise.all([
+          api.listQuotes(false),
+          api.listQuotes(true),
+          api.listCatalog(),
+          api.listRateCard(),
+        ]);
+
+        const existingQuotes = await velaDb.quotes.toArray();
+        const byServerId = new Map(
+          existingQuotes.filter((q) => q.serverId).map((q) => [q.serverId!, q]),
+        );
+
+        const allServerQuotes = [...activeRes.quotes, ...archivedRes.quotes];
+        for (const raw of allServerQuotes) {
+          const sid = String(raw.id);
+          const local = byServerId.get(sid);
+          const mapped = mapServerQuoteToLocal(raw, local);
+          // SYNC-05: If local draft had unsynced dirty edits and server revision moved, surface review banner
+          if (
+            local?.localDirty &&
+            local.serverRevision &&
+            mapped.serverRevision &&
+            local.serverRevision !== mapped.serverRevision &&
+            !isFrozenStatus(mapped.status)
+          ) {
+            mapped.needsReviewConflict = true;
+          }
+          await velaDb.quotes.put(mapped);
+        }
+
+        const catItems: CatalogItem[] = catRes.items.map((raw) => ({
+          id: String(raw.id),
+          serverId: String(raw.id),
+          name: String(raw.name ?? ""),
+          unit: String(raw.unit ?? "each"),
+          unitPriceCents: Number(raw.unitPriceCents ?? 0),
+          category: String(raw.tradeCategory ?? "general"),
+          isArchived: Boolean(raw.isArchived),
+          updatedAt: String(raw.updatedAt ?? new Date().toISOString()),
+        }));
+        await velaDb.catalog.clear();
+        await velaDb.catalog.bulkPut(catItems);
+
+        await velaDb.rateCard.clear();
+        await velaDb.rateCard.bulkPut(rateRes.entries ?? []);
+        await reloadFromDb();
+      } catch {
+        // Keep cached IndexedDB data visible when offline or backend cold-starting
+      }
+    },
+
+    processSyncQueue: async () => {
+      if (get().demoMode || !navigator.onLine) return;
+      if (syncSingleFlight) return syncSingleFlight;
+
+      syncSingleFlight = (async () => {
+        set({ syncing: true });
+        try {
+          const now = Date.now();
+          const pending = await velaDb.syncQueue
+            .where("status")
+            .equals("pending")
+            .filter((item) => item.nextRetryAt <= now)
+            .sortBy("createdAt");
+
+          for (const item of pending) {
+            if (!item.id) continue;
+            try {
+              const payload = JSON.parse(item.payloadJson) as Record<string, unknown>;
+              if (item.entityType === "quote_create") {
+                const quote = await velaDb.quotes.get(item.entityLocalId);
+                if (!quote) {
+                  await velaDb.syncQueue.delete(item.id);
+                  continue;
+                }
+                const res = await api.createQuote({
+                  clientKey: quote.clientKey,
+                  status: "draft_local",
+                  customerName: quote.customerName,
+                  jobTitle: quote.jobTitle,
+                  customerPhone: quote.customerPhone,
+                  privateNote: quote.privateNote,
+                  clientSentence: quote.clientSentence,
+                  exclusions: quote.exclusions,
+                  totalCents: quote.totalCents,
+                });
+                const mapped = mapServerQuoteToLocal(res.quote, quote);
+                mapped.lineItems = quote.lineItems;
+                mapped.rooms = quote.rooms;
+                mapped.photos = quote.photos;
+                await velaDb.quotes.put(mapped);
+                await velaDb.syncQueue.delete(item.id);
+              } else if (item.entityType === "quote_update") {
+                let quote = await velaDb.quotes.get(item.entityLocalId);
+                if (!quote) {
+                  await velaDb.syncQueue.delete(item.id);
+                  continue;
+                }
+                if (!quote.serverId) {
+                  const created = await api.createQuote({
+                    clientKey: quote.clientKey,
+                    status: "draft_local",
+                    customerName: quote.customerName,
+                    jobTitle: quote.jobTitle,
+                    customerPhone: quote.customerPhone,
+                    totalCents: quote.totalCents,
+                  });
+                  quote = { ...quote, serverId: String(created.quote.id) };
+                  await velaDb.quotes.put(quote);
+                }
+                const updated = await api.updateQuote(quote.serverId!, toPutBody(quote));
+                const mapped = mapServerQuoteToLocal(updated.quote, quote);
+                await velaDb.quotes.put(mapped);
+                await velaDb.syncQueue.delete(item.id);
+              } else if (item.entityType === "quote_archive") {
+                const quote = await velaDb.quotes.get(item.entityLocalId);
+                if (quote?.serverId) {
+                  await api.archiveQuote(quote.serverId, Boolean(payload.archived));
+                }
+                await velaDb.syncQueue.delete(item.id);
+              } else if (item.entityType === "voice_upload") {
+                const quote = await velaDb.quotes.get(item.entityLocalId);
+                const rec = await velaDb.recordings.get(item.entityLocalId);
+                if (!quote || !rec) {
+                  await velaDb.syncQueue.delete(item.id);
+                  continue;
+                }
+                const uploaded = await api.uploadVoice(rec.blob, rec.mime, {
+                  quoteServerId: quote.serverId,
+                  clientKey: quote.clientKey,
+                });
+                await velaDb.quotes.update(quote.localId, {
+                  serverId: uploaded.quoteId,
+                  voiceJobId: uploaded.jobId,
+                  status: "ai_processing",
+                  updatedAt: new Date().toISOString(),
+                });
+                await velaDb.syncQueue.delete(item.id);
+              } else if (item.entityType === "photo_upload") {
+                const quote = await velaDb.quotes.get(item.entityLocalId);
+                if (!quote?.serverId) {
+                  // Wait for parent quote serverId
+                  continue;
+                }
+                const photo = quote.photos.find((p) => p.clientId === payload.clientId);
+                if (!photo || photo.uploaded || !photo.localDataUrl) {
+                  await velaDb.syncQueue.delete(item.id);
+                  continue;
+                }
+                const blob = await (await fetch(photo.localDataUrl)).blob();
+                const res = await api.uploadPhoto(quote.serverId, blob, {
+                  clientId: photo.clientId,
+                  roomId: photo.roomId,
+                  lineClientId: photo.lineClientId,
+                });
+                const nextPhotos = quote.photos.map((p) =>
+                  p.clientId === photo.clientId
+                    ? { ...p, id: String(res.photo.id), uploaded: true }
+                    : p,
+                );
+                await velaDb.quotes.update(quote.localId, { photos: nextPhotos });
+                await velaDb.syncQueue.delete(item.id);
+              } else if (item.entityType === "catalog_upsert") {
+                const cat = await velaDb.catalog.get(item.entityLocalId);
+                if (!cat) {
+                  await velaDb.syncQueue.delete(item.id);
+                  continue;
+                }
+                if (cat.serverId) {
+                  await api.updateCatalogItem(cat.serverId, {
+                    name: cat.name,
+                    unit: cat.unit,
+                    unitPriceCents: cat.unitPriceCents,
+                    tradeCategory: cat.category,
+                  });
+                } else {
+                  const res = await api.createCatalogItem({
+                    name: cat.name,
+                    unit: cat.unit,
+                    unitPriceCents: cat.unitPriceCents,
+                    tradeCategory: cat.category,
+                    clientKey: cat.clientKey ?? cat.id,
+                  });
+                  await velaDb.catalog.update(cat.id, { serverId: String(res.item.id) });
+                }
+                await velaDb.syncQueue.delete(item.id);
+              } else if (item.entityType === "catalog_archive") {
+                const cat = await velaDb.catalog.get(item.entityLocalId);
+                if (cat?.serverId) {
+                  await api.archiveCatalogItem(cat.serverId, Boolean(payload.isArchived));
+                }
+                await velaDb.syncQueue.delete(item.id);
+              }
+            } catch (err) {
+              const message = err instanceof Error ? err.message : "Sync failed";
+              const isFreezeConflict = err instanceof ApiError && err.status === 409;
+              const nextAttempts = item.attempts + 1;
+              if (isFreezeConflict || nextAttempts > RETRY_DELAYS_MS.length) {
+                await velaDb.syncQueue.update(item.id, {
+                  status: "dead_letter",
+                  attempts: nextAttempts,
+                  lastError: message,
+                });
+              } else {
+                const delay = RETRY_DELAYS_MS[nextAttempts - 1] ?? 900_000;
+                await velaDb.syncQueue.update(item.id, {
+                  attempts: nextAttempts,
+                  nextRetryAt: Date.now() + delay,
+                  lastError: message,
+                });
+              }
+            }
+          }
+          await reloadFromDb();
+        } finally {
+          set({ syncing: false });
+          syncSingleFlight = null;
+        }
+      })();
+
+      return syncSingleFlight;
+    },
+
+    retrySyncItem: async (id) => {
+      await velaDb.syncQueue.update(id, {
+        status: "pending",
+        attempts: 0,
+        nextRetryAt: Date.now(),
+        lastError: null,
+      });
+      await reloadFromDb();
+      await get().processSyncQueue();
+    },
+
+    createManualQuote: async () => {
+      const now = new Date().toISOString();
+      const localId = crypto.randomUUID();
+      const quote: Quote = {
+        localId,
+        serverId: null,
+        clientKey: localId,
+        status: "draft_local",
+        customerName: null,
+        jobTitle: null,
+        customerPhone: null,
+        totalCents: 0,
+        createdAt: now,
+        updatedAt: now,
+        serverRevision: null,
+        sentAt: null,
+        voiceJobId: null,
+        isArchived: false,
+        privateNote: null,
+        clientSentence: null,
+        exclusions: null,
+        rooms: [],
+        lineItems: [],
+        photos: [],
+        localDirty: true,
+      };
+      await velaDb.quotes.put(quote);
+      await reloadFromDb();
+      return quote;
+    },
+
+    saveQuoteDraft: async (quote, learnPrices) => {
+      const next: Quote = {
+        ...quote,
+        totalCents: quoteTotalCents(quote.lineItems),
+        updatedAt: new Date().toISOString(),
+        localDirty: true,
+        needsReviewConflict: false,
+      };
+      await velaDb.quotes.put(next);
+      await reloadFromDb();
+
+      if (!get().demoMode) {
+        await enqueueSync("quote_update", next.localId, {});
+        void get().processSyncQueue();
+
+        // Learn confirmed prices on rate card silently
+        if (learnPrices && learnPrices.length > 0 && navigator.onLine) {
+          const trade = get().contractor?.trade ?? null;
+          for (const line of learnPrices) {
+            if (line.name.trim() && line.unitPriceCents && line.unitPriceCents > 0) {
+              api
+                .upsertRateCard({
+                  name: line.name.trim(),
+                  unit: line.unit || "each",
+                  unitPriceCents: line.unitPriceCents,
+                  trade,
+                })
+                .catch(() => {});
+            }
+          }
+        }
+      }
+    },
+
+    archiveQuote: async (localId, archived) => {
+      await velaDb.quotes.update(localId, {
+        isArchived: archived,
+        updatedAt: new Date().toISOString(),
+      });
+      await reloadFromDb();
+      await enqueueSync("quote_archive", localId, { archived });
+      void get().processSyncQueue();
+    },
+
+    hardDeleteEmptyDraft: async (localId) => {
+      const q = await velaDb.quotes.get(localId);
+      if (!q || q.serverId) return;
+      await velaDb.quotes.delete(localId);
+      await velaDb.recordings.delete(localId);
+      await velaDb.syncQueue.where({ entityLocalId: localId }).delete();
+      await reloadFromDb();
+    },
+
+    duplicateQuote: async (localId) => {
+      const source = await velaDb.quotes.get(localId);
+      if (!source) return null;
+      const copy = buildDuplicateDraft(source);
+      await velaDb.quotes.put(copy);
+      await reloadFromDb();
+      await enqueueSync("quote_update", copy.localId, {});
+      void get().processSyncQueue();
+      return copy;
+    },
+
+    snoozeFollowUp: async (localId) => {
+      await velaDb.quotes.update(localId, {
+        followedUpAt: new Date().toISOString(),
+      });
+      await reloadFromDb();
+    },
+
+    dismissFollowUp: async (localId) => {
+      await velaDb.quotes.update(localId, {
+        followUpDismissed: true,
+      });
+      await reloadFromDb();
+    },
+
+    mintApprovalLinkAndSend: async (localId, opts) => {
+      let quote = await velaDb.quotes.get(localId);
+      if (!quote) return { approvalUrl: null };
+
+      if (opts.customerPhone !== undefined) {
+        quote = { ...quote, customerPhone: opts.customerPhone };
+        await velaDb.quotes.put(quote);
+      }
+
+      if (get().demoMode) {
+        const demoUrl = `${window.location.origin}/q/demo-${quote.localId}`;
+        await velaDb.quotes.update(localId, {
+          approvalUrl: demoUrl,
+          ...(opts.markSent
+            ? { status: "sent", sentAt: quote.sentAt ?? new Date().toISOString() }
+            : {}),
+        });
+        await reloadFromDb();
+        return { approvalUrl: demoUrl };
+      }
+
+      // Ensure latest draft is synced to server before minting snapshot
+      if (!quote.serverId) {
+        const created = await api.createQuote({
+          clientKey: quote.clientKey,
+          status: "draft_local",
+          customerName: quote.customerName,
+          jobTitle: quote.jobTitle,
+          customerPhone: quote.customerPhone,
+          totalCents: quoteTotalCents(quote.lineItems),
+        });
+        quote = { ...quote, serverId: String(created.quote.id) };
+        await velaDb.quotes.put(quote);
+      }
+
+      if (!isFrozenStatus(quote.status)) {
+        const updated = await api.updateQuote(quote.serverId!, toPutBody(quote));
+        quote = mapServerQuoteToLocal(updated.quote, quote);
+        await velaDb.quotes.put(quote);
+      }
+
+      let approvalUrl = quote.approvalUrl ?? null;
+      try {
+        const res = await api.sendQuote(quote.serverId!, {
+          linkOnly: !opts.markSent,
+          customerPhone: quote.customerPhone,
+        });
+        if (res.approvalUrl) approvalUrl = res.approvalUrl;
+        await velaDb.quotes.update(localId, {
+          approvalUrl,
+          status: res.status as Quote["status"],
+          sentAt: res.sentAt ?? quote.sentAt,
+        });
+      } catch (err) {
+        // 409 means snapshot already exists — reuse stored approvalUrl if we have it
+        if (!(err instanceof ApiError && err.status === 409)) {
+          throw err;
+        }
+      }
+
+      await reloadFromDb();
+      return { approvalUrl };
+    },
+
+    markQuoteSent: async (localId) => {
+      const quote = await velaDb.quotes.get(localId);
+      if (!quote || isFrozenStatus(quote.status)) return;
+      const sentAt = quote.sentAt ?? new Date().toISOString();
+      await velaDb.quotes.update(localId, {
+        status: "sent",
+        sentAt,
+        updatedAt: new Date().toISOString(),
+      });
+      await reloadFromDb();
+      if (!get().demoMode && quote.serverId) {
+        await enqueueSync("quote_update", localId, {});
+        void get().processSyncQueue();
+      }
+    },
+
+    saveVoiceRecordingAndQueue: async (blob, mime, durationSec) => {
+      const now = new Date().toISOString();
+      const localId = crypto.randomUUID();
+      const quote: Quote = {
+        localId,
+        serverId: null,
+        clientKey: localId,
+        status: "ai_processing",
+        customerName: null,
+        jobTitle: null,
+        customerPhone: null,
+        totalCents: 0,
+        createdAt: now,
+        updatedAt: now,
+        serverRevision: null,
+        sentAt: null,
+        voiceJobId: null,
+        isArchived: false,
+        privateNote: null,
+        clientSentence: null,
+        exclusions: null,
+        rooms: [],
+        lineItems: [],
+        photos: [],
+        localDirty: true,
+      };
+
+      // Save recording to IndexedDB BEFORE attempting upload so audio is never lost!
+      await velaDb.recordings.put({
+        quoteLocalId: localId,
+        blob,
+        mime,
+        durationSec,
+        createdAt: Date.now(),
+      });
+      await velaDb.quotes.put(quote);
+      await reloadFromDb();
+
+      if (get().demoMode) {
+        // Simulate a realistic 3-second AI build in demo mode
+        setTimeout(async () => {
+          const roomId = crypto.randomUUID();
+          const demoLines: QuoteLineItem[] = [
+            {
+              id: crypto.randomUUID(),
+              clientId: crypto.randomUUID(),
+              name: "Kitchen faucet",
+              quantity: 1,
+              unitPriceCents: 18500,
+              unit: "each",
+              confidence: 0.94,
+              catalogItemId: "cat-1",
+              privateNote: null,
+              priceSource: "catalog",
+              quantitySource: "heard",
+              optionGroupId: null,
+              optionRole: null,
+              roomId,
+            },
+            {
+              id: crypto.randomUUID(),
+              clientId: crypto.randomUUID(),
+              name: "Shutoff valves",
+              quantity: 2,
+              unitPriceCents: null,
+              unit: "each",
+              confidence: 0.89,
+              catalogItemId: null,
+              privateNote: null,
+              priceSource: "unknown",
+              quantitySource: "heard",
+              optionGroupId: null,
+              optionRole: null,
+              roomId,
+            },
+          ];
+          await velaDb.quotes.update(localId, {
+            status: "draft_local",
+            jobTitle: "Voice quote",
+            rooms: [{ id: roomId, name: "Kitchen", privateNote: null }],
+            lineItems: demoLines,
+            totalCents: quoteTotalCents(demoLines),
+            updatedAt: new Date().toISOString(),
+          });
+          await reloadFromDb();
+        }, 2800);
+        return quote;
+      }
+
+      if (navigator.onLine) {
+        try {
+          const uploaded = await api.uploadVoice(blob, mime, {
+            clientKey: quote.clientKey,
+          });
+          const updated: Quote = {
+            ...quote,
+            serverId: uploaded.quoteId,
+            voiceJobId: uploaded.jobId,
+          };
+          await velaDb.quotes.put(updated);
+          await reloadFromDb();
+          return updated;
+        } catch {
+          // Queue offline for automatic retry
+          await enqueueSync("voice_upload", localId, {});
+        }
+      } else {
+        await enqueueSync("voice_upload", localId, {});
+      }
+      return quote;
+    },
+
+    retryVoiceUpload: async (quoteLocalId) => {
+      const rec = await velaDb.recordings.get(quoteLocalId);
+      const quote = await velaDb.quotes.get(quoteLocalId);
+      if (!rec || !quote) return;
+      await velaDb.quotes.update(quoteLocalId, {
+        status: "ai_processing",
+        failureStage: null,
+      });
+      await reloadFromDb();
+      await enqueueSync("voice_upload", quoteLocalId, {});
+      await get().processSyncQueue();
+    },
+
+    pollVoiceJob: async (quoteLocalId) => {
+      const quote = await velaDb.quotes.get(quoteLocalId);
+      if (!quote) return "failed";
+      if (quote.status === "draft_local") return "complete";
+      if (quote.status === "ai_failed") return "failed";
+      if (get().demoMode) return "processing";
+
+      if (!quote.voiceJobId && !quote.serverId) {
+        // Still queued offline
+        return "processing";
+      }
+
+      try {
+        if (quote.voiceJobId) {
+          const st = await api.getVoiceStatus(quote.voiceJobId);
+          if (st.status === "failed") {
+            await velaDb.quotes.update(quoteLocalId, {
+              status: "ai_failed",
+              failureStage: st.failureStage ?? "asr",
+            });
+            await reloadFromDb();
+            return "failed";
+          }
+          if (st.status === "complete") {
+            const targetId = st.draftId ?? quote.serverId!;
+            const draft = await api.getVoiceDraft(targetId);
+            const lines: QuoteLineItem[] = draft.lineItems.map((l) => {
+              const cid = crypto.randomUUID();
+              return {
+                id: cid,
+                clientId: cid,
+                name: String(l.name ?? ""),
+                quantity: Number(l.quantity ?? 1),
+                unitPriceCents:
+                  typeof l.unitPriceCents === "number" && l.unitPriceCents > 0
+                    ? l.unitPriceCents
+                    : null,
+                unit: typeof l.unit === "string" ? l.unit : null,
+                confidence: typeof l.confidence === "number" ? l.confidence : null,
+                catalogItemId: typeof l.catalogItemId === "string" ? l.catalogItemId : null,
+                privateNote: null,
+                priceSource: (typeof l.priceSource === "string"
+                  ? l.priceSource
+                  : null) as QuoteLineItem["priceSource"],
+                quantitySource: (typeof l.quantitySource === "string"
+                  ? l.quantitySource
+                  : null) as QuoteLineItem["quantitySource"],
+                optionGroupId: null,
+                optionRole: null,
+                roomId: typeof l.roomId === "string" ? l.roomId : null,
+              };
+            });
+            await velaDb.quotes.update(quoteLocalId, {
+              serverId: targetId,
+              status: "draft_local",
+              totalCents: quoteTotalCents(lines),
+              clientSentence: draft.clientSentence,
+              exclusions: draft.exclusions,
+              rooms: draft.rooms,
+              lineItems: lines,
+              updatedAt: new Date().toISOString(),
+            });
+            // Safe to clear local audio blob once committed
+            await velaDb.recordings.delete(quoteLocalId);
+            await reloadFromDb();
+            return "complete";
+          }
+        } else if (quote.serverId) {
+          const full = await api.getQuote(quote.serverId);
+          const mapped = mapServerQuoteToLocal(full.quote, quote);
+          await velaDb.quotes.put(mapped);
+          await reloadFromDb();
+          if (mapped.status === "draft_local") return "complete";
+          if (mapped.status === "ai_failed") return "failed";
+        }
+      } catch {
+        // Keep polling gracefully on transient network hiccups
+      }
+      return "processing";
+    },
+
+    attachLocalPhoto: async (quoteLocalId, file, scope) => {
+      const quote = await velaDb.quotes.get(quoteLocalId);
+      if (!quote) return;
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result));
+        reader.onerror = () => reject(new Error("Could not read image"));
+        reader.readAsDataURL(file);
+      });
+      const clientId = crypto.randomUUID();
+      const photo = {
+        id: clientId,
+        clientId,
+        mime: file.type || "image/jpeg",
+        roomId: scope.roomId ?? null,
+        lineClientId: scope.lineClientId ?? null,
+        uploaded: false,
+        localDataUrl: dataUrl,
+      };
+      await velaDb.quotes.update(quoteLocalId, {
+        photos: [...quote.photos, photo],
+        updatedAt: new Date().toISOString(),
+      });
+      await reloadFromDb();
+      await enqueueSync("photo_upload", quoteLocalId, { clientId });
+      void get().processSyncQueue();
+    },
+
+    removeQuotePhoto: async (quoteLocalId, photoClientId) => {
+      const quote = await velaDb.quotes.get(quoteLocalId);
+      if (!quote) return;
+      await velaDb.quotes.update(quoteLocalId, {
+        photos: quote.photos.filter((p) => p.clientId !== photoClientId),
+        updatedAt: new Date().toISOString(),
+      });
+      await reloadFromDb();
+    },
+
+    upsertCatalogItem: async (input) => {
+      const id = input.id ?? crypto.randomUUID();
+      const existing = await velaDb.catalog.get(id);
+      const next: CatalogItem = {
+        id,
+        serverId: existing?.serverId ?? null,
+        clientKey: existing?.clientKey ?? id,
+        name: input.name.trim(),
+        unit: input.unit,
+        unitPriceCents: input.unitPriceCents,
+        category: input.category,
+        isArchived: false,
+        updatedAt: new Date().toISOString(),
+      };
+      await velaDb.catalog.put(next);
+      await reloadFromDb();
+      await enqueueSync("catalog_upsert", id, {});
+      void get().processSyncQueue();
+    },
+
+    archiveCatalogItem: async (id, archived) => {
+      await velaDb.catalog.update(id, {
+        isArchived: archived,
+        updatedAt: new Date().toISOString(),
+      });
+      await reloadFromDb();
+      await enqueueSync("catalog_archive", id, { isArchived: archived });
+      void get().processSyncQueue();
+    },
+
+    upsertRateCardItem: async (name, unit, unitPriceCents) => {
+      const trade = get().contractor?.trade ?? null;
+      if (get().demoMode) {
+        const existing = get().rateCard.find(
+          (r) => r.name.toLowerCase() === name.trim().toLowerCase() && r.unit === unit,
+        );
+        const entry: RateCardEntry = {
+          id: existing?.id ?? crypto.randomUUID(),
+          name: name.trim(),
+          unit,
+          unitPriceCents,
+          trade,
+          useCount: (existing?.useCount ?? 0) + 1,
+          source: existing?.source ?? "learned",
+          updatedAt: new Date().toISOString(),
+        };
+        await velaDb.rateCard.put(entry);
+        await reloadFromDb();
+        return;
+      }
+      const res = await api.upsertRateCard({ name: name.trim(), unit, unitPriceCents, trade });
+      await velaDb.rateCard.put(res.entry);
+      await reloadFromDb();
+    },
+
+    deleteRateCardItem: async (id) => {
+      await velaDb.rateCard.delete(id);
+      await reloadFromDb();
+      if (!get().demoMode) {
+        await api.deleteRateCard(id).catch(() => {});
+      }
+    },
+
+    importOldQuotesText: async (text) => {
+      if (get().demoMode) {
+        const { previewPastedRates } = await import("../domain/quote-logic");
+        const { parsed, skipped } = previewPastedRates(text);
+        for (const row of parsed) {
+          await velaDb.rateCard.put({
+            id: crypto.randomUUID(),
+            name: row.name,
+            unit: row.unit,
+            unitPriceCents: row.unitPriceCents,
+            trade: get().contractor?.trade ?? null,
+            useCount: 1,
+            source: "imported",
+            updatedAt: new Date().toISOString(),
+          });
+        }
+        await reloadFromDb();
+        return { imported: parsed.length, skipped };
+      }
+      const res = await api.importOldQuotes(text);
+      await get().hydrateFromServer();
+      return { imported: res.imported ?? 0, skipped: res.skipped ?? [] };
+    },
+  };
+});

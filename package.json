@@ -1,0 +1,28 @@
+{
+  "name": "vela-web",
+  "version": "1.0.0",
+  "private": true,
+  "engines": {
+    "node": ">=22.0.0 <23"
+  },
+  "workspaces": [
+    "apps/backend",
+    "apps/web"
+  ],
+  "scripts": {
+    "build": "npm run build --workspace=apps/web && npm run build --workspace=apps/backend",
+    "build:backend": "npm run build --workspace=apps/backend",
+    "build:web": "npm run build --workspace=apps/web",
+    "start": "npm run start --workspace=apps/backend",
+    "migrate": "npm run migrate --workspace=apps/backend",
+    "dev:backend": "npm run dev --workspace=apps/backend",
+    "dev:web": "npm run dev --workspace=apps/web",
+    "test:backend": "npm run test --workspace=apps/backend",
+    "test:web": "npm run test --workspace=apps/web",
+    "typecheck:backend": "npm run typecheck --workspace=apps/backend",
+    "typecheck:web": "npm run typecheck --workspace=apps/web"
+  },
+  "overrides": {
+    "proxy-addr": "2.0.8"
+  }
+}

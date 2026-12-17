@@ -1,0 +1,349 @@
+import { useMemo, useState } from "react";
+import { useNavigate } from "react-router-dom";
+import {
+  AlertTriangle,
+  BarChart3,
+  ChevronLeft,
+  LogOut,
+  MessageSquarePlus,
+  RefreshCw,
+} from "lucide-react";
+import { api } from "../api/client";
+import {
+  centsToInputString,
+  currencySymbol,
+  formatMoneyCents,
+  parseMoneyInputToCents,
+  taxLabelForCountry,
+} from "../domain/money";
+import { computeLocalStats, type StatsRange } from "../domain/quote-logic";
+import { useVelaStore } from "../store/use-vela-store";
+import type { CountryCode } from "../types/models";
+
+export function SettingsScreen() {
+  const navigate = useNavigate();
+  const contractor = useVelaStore((s) => s.contractor);
+  const quotes = useVelaStore((s) => s.quotes);
+  const syncQueue = useVelaStore((s) => s.syncQueue);
+  const demoMode = useVelaStore((s) => s.demoMode);
+  const saveContractorProfile = useVelaStore((s) => s.saveContractorProfile);
+  const hydrateFromServer = useVelaStore((s) => s.hydrateFromServer);
+  const retrySyncItem = useVelaStore((s) => s.retrySyncItem);
+  const logout = useVelaStore((s) => s.logout);
+  const setToast = useVelaStore((s) => s.setToast);
+
+  const [country, setCountry] = useState<CountryCode>(contractor?.countryCode ?? "US");
+  const [trade, setTrade] = useState(contractor?.trade ?? "plumbing");
+  const [hourlyText, setHourlyText] = useState(
+    centsToInputString(contractor?.hourlyRateCents ?? 9500),
+  );
+  const [markupText, setMarkupText] = useState(
+    contractor?.markupPercent != null ? String(contractor.markupPercent) : "",
+  );
+  const [taxText, setTaxText] = useState(String(contractor?.vatPercent ?? 0));
+  const [saving, setSaving] = useState(false);
+
+  const [statsRange, setStatsRange] = useState<StatsRange>("30d");
+  const [feedback, setFeedback] = useState("");
+  const [sendingFeedback, setSendingFeedback] = useState(false);
+
+  const currency = country === "IL" ? "ILS" : "USD";
+  const sym = currencySymbol(currency);
+  const stats = useMemo(() => computeLocalStats(quotes, statsRange), [quotes, statsRange]);
+
+  async function handleSaveSettings() {
+    setSaving(true);
+    try {
+      const hourlyCents = parseMoneyInputToCents(hourlyText) ?? 0;
+      const markup =
+        markupText.trim() === "" ? null : Math.max(0, Math.min(500, Math.round(Number(markupText))));
+      const tax = Math.max(0, Math.min(100, Math.round(Number(taxText) || 0)));
+      await saveContractorProfile({
+        trade,
+        hourlyRateCents: hourlyCents,
+        markupPercent: Number.isFinite(markup) ? markup : null,
+        countryCode: country,
+        currencyCode: country === "IL" ? "ILS" : "USD",
+        unitSystem: country === "IL" ? "metric" : "imperial",
+        vatPercent: tax,
+      });
+      setToast("Settings saved");
+    } catch (err) {
+      setToast(err instanceof Error ? err.message : "Could not save settings");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleSendFeedback() {
+    if (!feedback.trim()) return;
+    setSendingFeedback(true);
+    try {
+      if (!demoMode) {
+        await api.sendFeedback(feedback.trim(), "web-settings");
+      }
+      setFeedback("");
+      setToast("Feedback sent — thank you!");
+    } catch {
+      setToast("Could not send feedback right now");
+    } finally {
+      setSendingFeedback(false);
+    }
+  }
+
+  return (
+    <div className="vela-shell flex min-h-dvh flex-col bg-vela-bg pb-12 safe-top safe-bottom">
+      <header className="flex items-center justify-between px-4 py-3">
+        <button
+          type="button"
+          onClick={() => navigate("/")}
+          className="flex h-11 w-11 items-center justify-center rounded-full bg-vela-card border border-vela-border text-white"
+        >
+          <ChevronLeft className="h-5 w-5" />
+        </button>
+        <h1 className="text-[18px] font-bold text-white">Profile & Settings</h1>
+        <div className="w-11" />
+      </header>
+
+      <main className="space-y-5 px-4 pt-2">
+        {/* Account summary */}
+        <div className="rounded-card border border-vela-border bg-vela-card p-4">
+          <div className="text-base font-bold text-white">
+            {contractor?.displayName || contractor?.email || contractor?.phone || "Contractor"}
+          </div>
+          <div className="mt-0.5 text-xs text-vela-muted">
+            {demoMode
+              ? "Interactive demo mode (data stored only in this browser)"
+              : contractor?.email || contractor?.phone}
+          </div>
+        </div>
+
+        {/* Local Quote Stats */}
+        <section className="rounded-card border border-vela-border bg-vela-card p-4">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2 text-sm font-bold text-white">
+              <BarChart3 className="h-4 w-4 text-vela-accent" />
+              On-device stats
+            </div>
+            <div className="flex gap-1">
+              {[
+                { id: "30d" as const, label: "30d" },
+                { id: "month" as const, label: "Month" },
+                { id: "all" as const, label: "All" },
+              ].map((r) => (
+                <button
+                  key={r.id}
+                  type="button"
+                  onClick={() => setStatsRange(r.id)}
+                  className={`rounded-full px-2.5 py-1 text-[11px] font-semibold ${
+                    statsRange === r.id ? "bg-white text-black" : "bg-vela-surface text-vela-muted"
+                  }`}
+                >
+                  {r.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="mt-4 grid grid-cols-2 gap-3">
+            <div className="rounded-2xl bg-vela-surface p-3">
+              <div className="text-[11px] text-vela-muted">Approved</div>
+              <div className="mt-0.5 text-lg font-extrabold text-vela-success tabular-nums">
+                {formatMoneyCents(stats.approvedTotalCents, currency)}
+              </div>
+              <div className="text-[11px] text-vela-dim">
+                {stats.approved} {stats.approved === 1 ? "quote" : "quotes"}
+              </div>
+            </div>
+            <div className="rounded-2xl bg-vela-surface p-3">
+              <div className="text-[11px] text-vela-muted">Sent volume</div>
+              <div className="mt-0.5 text-lg font-extrabold text-white tabular-nums">
+                {formatMoneyCents(stats.sentTotalCents, currency)}
+              </div>
+              <div className="text-[11px] text-vela-dim">
+                {stats.approvalRate != null
+                  ? `${stats.approvalRate}% win rate`
+                  : `${stats.sent} awaiting`}
+              </div>
+            </div>
+          </div>
+        </section>
+
+        {/* Pricing & Locale Settings */}
+        <section className="space-y-3.5 rounded-card border border-vela-border bg-vela-card p-4">
+          <h2 className="text-sm font-bold text-white">Locale & pricing defaults</h2>
+
+          <div className="grid grid-cols-2 gap-2.5">
+            {(["US", "IL"] as const).map((c) => (
+              <button
+                key={c}
+                type="button"
+                onClick={() => {
+                  setCountry(c);
+                  setTaxText(c === "IL" ? "18" : "0");
+                }}
+                className={`rounded-xl border px-3 py-2.5 text-left text-xs font-semibold ${
+                  country === c
+                    ? "border-vela-accent bg-vela-accentSoft text-white"
+                    : "border-vela-border bg-vela-surface text-vela-muted"
+                }`}
+              >
+                {c === "US" ? "United States (USD, ft)" : "Israel (ILS ₪, m)"}
+              </button>
+            ))}
+          </div>
+
+          <div className="grid grid-cols-3 gap-2.5">
+            <div>
+              <label className="mb-1 block text-[11px] text-vela-muted">Hourly ({sym})</label>
+              <input
+                type="number"
+                inputMode="decimal"
+                value={hourlyText}
+                onChange={(e) => setHourlyText(e.target.value)}
+                className="w-full rounded-xl border border-vela-border bg-vela-surface px-3 py-2.5 text-sm font-bold text-white tabular-nums focus:border-vela-accent focus:outline-none"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] text-vela-muted">Markup (%)</label>
+              <input
+                type="number"
+                inputMode="numeric"
+                value={markupText}
+                onChange={(e) => setMarkupText(e.target.value)}
+                placeholder="—"
+                className="w-full rounded-xl border border-vela-border bg-vela-surface px-3 py-2.5 text-sm font-bold text-white tabular-nums focus:border-vela-accent focus:outline-none"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] text-vela-muted">
+                {taxLabelForCountry(country)} (%)
+              </label>
+              <input
+                type="number"
+                inputMode="numeric"
+                value={taxText}
+                onChange={(e) => setTaxText(e.target.value)}
+                className="w-full rounded-xl border border-vela-border bg-vela-surface px-3 py-2.5 text-sm font-bold text-white tabular-nums focus:border-vela-accent focus:outline-none"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label className="mb-1 block text-[11px] text-vela-muted">Trade</label>
+            <select
+              value={trade}
+              onChange={(e) => setTrade(e.target.value)}
+              className="w-full rounded-xl border border-vela-border bg-vela-surface px-3 py-2.5 text-sm text-white focus:border-vela-accent focus:outline-none"
+            >
+              <option value="plumbing">Plumbing</option>
+              <option value="electrical">Electrical</option>
+              <option value="hvac">HVAC</option>
+            </select>
+          </div>
+
+          <button
+            type="button"
+            disabled={saving}
+            onClick={() => void handleSaveSettings()}
+            className="flex min-h-[48px] w-full items-center justify-center rounded-2xl bg-vela-accent text-sm font-semibold text-black disabled:opacity-50"
+          >
+            {saving ? "Saving…" : "Save settings"}
+          </button>
+        </section>
+
+        {/* Sync queue / issues */}
+        {!demoMode && (
+          <section className="space-y-3 rounded-card border border-vela-border bg-vela-card p-4">
+            <div className="flex items-center justify-between">
+              <h2 className="text-sm font-bold text-white">Sync status</h2>
+              <button
+                type="button"
+                onClick={() => {
+                  void hydrateFromServer();
+                  setToast("Refreshing from server…");
+                }}
+                className="inline-flex items-center gap-1.5 text-xs font-semibold text-vela-accent"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                Refresh
+              </button>
+            </div>
+
+            {syncQueue.length === 0 ? (
+              <p className="text-xs text-vela-muted">All changes synced cleanly.</p>
+            ) : (
+              <div className="space-y-2">
+                {syncQueue.map((item) => (
+                  <div
+                    key={item.id}
+                    className="flex items-center justify-between gap-2 rounded-xl border border-vela-border bg-vela-surface px-3 py-2.5"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 text-xs font-semibold text-white">
+                        {item.status === "dead_letter" && (
+                          <AlertTriangle className="h-3.5 w-3.5 text-vela-danger" />
+                        )}
+                        {item.entityType.replace("_", " ")}
+                      </div>
+                      {item.lastError && (
+                        <div className="truncate text-[11px] text-vela-danger">
+                          {item.lastError}
+                        </div>
+                      )}
+                    </div>
+                    {item.id != null && (
+                      <button
+                        type="button"
+                        onClick={() => void retrySyncItem(item.id!)}
+                        className="rounded-lg bg-vela-elevated px-3 py-1.5 text-xs font-semibold text-white"
+                      >
+                        Retry
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        )}
+
+        {/* Beta feedback */}
+        <section className="space-y-2.5 rounded-card border border-vela-border bg-vela-card p-4">
+          <div className="flex items-center gap-2 text-sm font-bold text-white">
+            <MessageSquarePlus className="h-4 w-4 text-vela-muted" />
+            Send feedback
+          </div>
+          <textarea
+            rows={2}
+            value={feedback}
+            onChange={(e) => setFeedback(e.target.value)}
+            placeholder="Spot a bug or something awkward on site?"
+            className="w-full rounded-xl border border-vela-border bg-vela-surface p-3 text-sm text-white placeholder-vela-dim focus:border-vela-accent focus:outline-none"
+          />
+          <button
+            type="button"
+            disabled={sendingFeedback || !feedback.trim()}
+            onClick={() => void handleSendFeedback()}
+            className="flex min-h-[44px] w-full items-center justify-center rounded-xl bg-vela-elevated text-xs font-semibold text-white disabled:opacity-40"
+          >
+            {sendingFeedback ? "Sending…" : "Send note"}
+          </button>
+        </section>
+
+        {/* Logout */}
+        <button
+          type="button"
+          onClick={async () => {
+            await logout();
+            navigate("/login", { replace: true });
+          }}
+          className="flex min-h-[52px] w-full items-center justify-center gap-2 rounded-2xl border border-vela-danger/40 bg-vela-dangerSoft text-sm font-semibold text-vela-danger"
+        >
+          <LogOut className="h-4 w-4" />
+          {demoMode ? "Exit demo & sign in" : "Log out"}
+        </button>
+      </main>
+    </div>
+  );
+}
