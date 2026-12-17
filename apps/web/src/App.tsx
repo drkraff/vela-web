@@ -1,16 +1,37 @@
-import { useEffect } from "react";
+import { Suspense, lazy, useEffect } from "react";
 import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 import { AuthScreen } from "./screens/AuthScreen";
-import { BuildingQuoteScreen } from "./screens/BuildingQuoteScreen";
-import { CatalogScreen } from "./screens/CatalogScreen";
-import { DraftQuoteScreen } from "./screens/DraftQuoteScreen";
-import { OnboardingScreen } from "./screens/OnboardingScreen";
-import { QuoteDetailScreen } from "./screens/QuoteDetailScreen";
 import { QuotesScreen } from "./screens/QuotesScreen";
-import { SendQuoteScreen } from "./screens/SendQuoteScreen";
-import { SettingsScreen } from "./screens/SettingsScreen";
-import { VoiceRecordScreen } from "./screens/VoiceRecordScreen";
 import { useVelaStore } from "./store/use-vela-store";
+
+const BuildingQuoteScreen = lazy(() =>
+  import("./screens/BuildingQuoteScreen").then((m) => ({ default: m.BuildingQuoteScreen })),
+);
+const CatalogScreen = lazy(() =>
+  import("./screens/CatalogScreen").then((m) => ({ default: m.CatalogScreen })),
+);
+const DraftQuoteScreen = lazy(() =>
+  import("./screens/DraftQuoteScreen").then((m) => ({ default: m.DraftQuoteScreen })),
+);
+const OnboardingScreen = lazy(() =>
+  import("./screens/OnboardingScreen").then((m) => ({ default: m.OnboardingScreen })),
+);
+const QuoteDetailScreen = lazy(() =>
+  import("./screens/QuoteDetailScreen").then((m) => ({ default: m.QuoteDetailScreen })),
+);
+const SendQuoteScreen = lazy(() =>
+  import("./screens/SendQuoteScreen").then((m) => ({ default: m.SendQuoteScreen })),
+);
+const SettingsScreen = lazy(() =>
+  import("./screens/SettingsScreen").then((m) => ({ default: m.SettingsScreen })),
+);
+const VoiceRecordScreen = lazy(() =>
+  import("./screens/VoiceRecordScreen").then((m) => ({ default: m.VoiceRecordScreen })),
+);
+
+function ScreenFallback() {
+  return <div className="min-h-dvh bg-vela-bg" aria-hidden="true" />;
+}
 
 function GlobalToast() {
   const toast = useVelaStore((s) => s.toast);
@@ -58,7 +79,8 @@ export function App() {
   return (
     <BrowserRouter>
       <GlobalToast />
-      <Routes>
+      <Suspense fallback={<ScreenFallback />}>
+        <Routes>
         <Route
           path="/login"
           element={authenticated ? <Navigate to="/" replace /> : <AuthScreen />}
@@ -136,7 +158,8 @@ export function App() {
           }
         />
         <Route path="*" element={<Navigate to="/" replace />} />
-      </Routes>
+        </Routes>
+      </Suspense>
     </BrowserRouter>
   );
 }

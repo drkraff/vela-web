@@ -1,8 +1,8 @@
 # Vela Web (PWA) — Current Status & Roadmap
 
-**Last Updated:** 2026-12-17  
+**Last Updated:** 2026-12-17 (Session 2 — Live on Railway + Perf + P0 Complete)  
 **Workspace:** `c:\Users\kraff\Downloads\Vela-Antigravity`  
-**Git Status:** Standalone local repository (`git remote -v` is intentionally empty — **never** push to `drkraff/quoteSnap`, which belongs to the native mobile app).
+**Git Status:** Pushed to standalone repo `https://github.com/drkraff/vela-web` (`main`) — **never** push to `drkraff/quoteSnap`, which belongs to the native mobile app.
 
 > **How to use this file in a new chat:** Attach `@CURRENT_STATUS.md` and tell the agent what you want to tackle next (e.g., Railway deployment, spec backlog items, or new feature ideas).
 
@@ -42,11 +42,20 @@
 - `npm run typecheck:web` + `npm run test:web` (10 Vitest unit tests) + `npm run build` (including PWA `sw.js` & `manifest.webmanifest`): **PASS**.
 - **Mobile Browser QA (`390×844`):** Caught and fixed a fixed-bottom-bar `100dvh` overlay bug (`.vela-shell` vs `.vela-container`), removed horizontal desktop scrollbars on unit pills, fixed `"1 quote"` pluralization, and re-verified every screen with real pointer clicks and zero console errors.
 
-### Tomorrow's First Step: Live Railway Deployment & Phone UAT
-1. Push `c:\Users\kraff\Downloads\Vela-Antigravity` to a **new GitHub repo** (separate from `drkraff/quoteSnap`).
-2. Create a Railway project + Postgres database plugin.
-3. Configure env vars: `DATABASE_URL`, `JWT_ACCESS_SECRET`, `PUBLIC_BASE_URL`, `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET`, and `XAI_API_KEY` / `OPENAI_API_KEY`.
-4. Test end-to-end on a real phone over HTTPS: Register → Onboarding → Real voice recording (English & Hebrew) → Draft review → Send link → Open `/q/:token` → Approve → Add to Home Screen.
+### Live Railway Deployment & Session 2 Upgrades (Done & Verified)
+- **Live on Railway:** Deployed `drkraff/vela-web` (`main`) + Postgres on Railway (`PORT=8080`, `/ready` returning `{"status":"ready"}`, migrations `001`–`034` applied). Fixed `webDistDir` path resolution in `apps/backend/src/index.ts`.
+- **Voice Pricing & Auth UAT Fixes:**
+  - Clarified `quote-extract.ts` prompt so spoken prices always populate `spokenUnitPriceCents` even on catalog-matched items, and intro job-overview sentences stay in `clientSentence` instead of generating extra catalog lines.
+  - Added exact case-insensitive catalog name fallback in `voice-validation.ts` + `voice-processor.ts` when the model omits/mangles catalog UUIDs.
+  - Fixed `spoken-extract.ts` generic-verb collisions (`install`/`replace`) and clause bleed-over across items.
+  - Made email registration/login case-insensitive (`LOWER(email)`) in `routes/auth.ts`.
+- **Performance Optimizations:**
+  - Lazy-loaded `jsPDF` on-demand (`await import("jspdf")`) and `React.lazy` route-split secondary screens — cutting initial startup JS by **~58%** (`794 kB / 245 kB gzip` → `~330 kB / ~105 kB gzip`).
+  - Converted `VoiceRecordScreen.tsx` waveform to GPU-composited `transform: scaleY()` via DOM refs (0 React re-renders/sec while recording).
+  - Guarded `online`/`offline` listeners in `use-vela-store.ts` and excluded unused `html2canvas`/`purify` from PWA precache.
+- **Vela Dark-Mode PDF & `/q/:token` Approval Page:**
+  - Redesigned `buildCustomerQuotePdf` (`apps/web/src/domain/share.ts`) and public `/q/:token` (`apps/backend/src/quotes/approval-page.ts`) to match Vela's dark-mode card UI (`#0F0F0F` / `#181818` / `#1E1E1E` / `#FF6B2C`).
+  - Added `"Other items"` header above ungrouped lines in `DraftQuoteScreen.tsx` and eliminated duplicate room-name subtitle in `quote-logic.ts`.
 
 ---
 
@@ -69,12 +78,13 @@
 
 ## 3. New Features Backlog (Beyond the Spec — Quick Wins & Voice-AI Research)
 
-### Immediate UX Quick Wins (Low Effort, High Impact)
-- [ ] **WhatsApp Share Button on Send Screen:** One-tap `https://wa.me/<phone>?text=...` pre-filled with quote summary + `/q/:token` link (essential for Israeli contractors and widely used in the US; zero API cost).
-- [ ] **Smart One-Tap Follow-Up Messages:** On the `N need follow-up` tab, add a **Send follow-up** button that opens SMS/WhatsApp pre-filled with a polite nudge + the existing approval link.
-- [ ] **Saved Audio Playback on `ai_failed` Quotes:** Mini audio player on failed quotes using the recording already saved in IndexedDB so the contractor can listen back while entering lines manually.
-- [ ] **"Add to Home Screen" Install Helper:** Native one-tap Android install banner (`beforeinstallprompt`) + dismissible iOS Safari (*Share → Add to Home Screen*) tip that hides itself automatically once launched in standalone PWA mode.
-- [ ] **Unit Pill Wrap Polish:** Switch the unit selector strip in `LineItemEditSheet.tsx` to wrap cleanly on `390px` screens so `"Flat / Job"` never clips at the right edge.
+### Immediate UX Quick Wins (Low Effort, High Impact) — ALL DONE
+- [x] **Vela Dark-Mode `/q/:token` Approval Page:** Restyled public customer approval page to match Vela dark UI & PDF.
+- [x] **WhatsApp Share Button on Send Screen:** One-tap `https://wa.me/<phone>?text=...` with US/IL E.164 normalization and contact-picker fallback.
+- [x] **Smart One-Tap Follow-Up Messages:** Added **Text follow-up** & **WhatsApp** buttons on `N need follow-up` pre-filled with a polite nudge + approval link (auto-snoozes 3 days).
+- [x] **Saved Audio Playback on `ai_failed` Quotes:** Reusable `SavedAudioPlayer` on `BuildingQuoteScreen` and `DraftQuoteScreen` (with automatic `URL.revokeObjectURL` cleanup).
+- [x] **"Add to Home Screen" Install Helper:** `InstallBanner` with native Android `beforeinstallprompt` button + dismissible iOS Safari tip that auto-hides in standalone mode.
+- [x] **Unit Pill Wrap Polish:** Wrapped unit pills cleanly in `LineItemEditSheet.tsx` so `"Flat / Job"` never clips on `390px` screens.
 
 ### High-Impact Ideas Researched from Best-in-Class Voice-to-Structured-Output Apps
 *(Benchmarked against **Cleft**, **Voicenotes**, **AudioPen**, **Letterly**, **Handoff AI**, **QuoteIQ**, and clinical AI scribe UX patterns)*
@@ -97,5 +107,4 @@
    - Search bar / quick query across your own history (*"What did I quote for a water heater swap last month?"* or *"Show Maria's quotes"*) so contractors can check past pricing in seconds while talking to a homeowner.
 8. **Hands-Free Voice Edits on Draft** *(voice command patching)*
    - Quick mic button in the draft footer to speak edits when hands are wet or gloved (*"Set shutoff valves to 32 dollars each"*, *"Remove toilet reset"*, *"Move disposal to kitchen"*).
-9. **Home-Screen Quick-Record Shortcut (`manifest.webmanifest` `shortcuts`)**
-   - Add a PWA App Shortcut (`"Record a quote"` → `/record`) to `manifest.webmanifest` so long-pressing the Vela icon on Android (or using an iOS Shortcut) jumps **directly into live recording** in 1 tap.
+9. [x] **Home-Screen Quick-Record Shortcut (`manifest.webmanifest` `shortcuts`)** — Added `"Record a quote"` → `/record` shortcut to `apps/web/vite.config.ts`.

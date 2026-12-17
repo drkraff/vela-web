@@ -9,13 +9,15 @@ import {
   buildDuplicateDraft,
   computeLocalStats,
   confidenceTier,
+  displayQuoteSubtitle,
+  displayQuoteTitle,
   needsFollowUp,
   previewPastedRates,
   provenanceCaption,
   quoteTotalCents,
   toCustomerQuotePayload,
 } from "./quote-logic";
-import { buildSmsHref } from "./share";
+import { buildFollowUpMessage, buildSmsHref, buildWhatsAppHref } from "./share";
 import type { ContractorProfile, Quote, QuoteLineItem } from "../types/models";
 
 const contractor: ContractorProfile = {
@@ -182,7 +184,46 @@ describe("quote logic invariants", () => {
     expect(res.skipped).toEqual(["Just a header"]);
   });
 
-  it("builds SMS href cleanly", () => {
+  it("builds SMS and WhatsApp hrefs cleanly for US, IL, and blank phones", () => {
     expect(buildSmsHref("(555) 013-2044", "Hi Maria")).toContain("sms:5550132044");
+    expect(buildWhatsAppHref("(555) 013-2044", "Hi Maria", "US")).toBe(
+      "https://wa.me/15550132044?text=Hi%20Maria",
+    );
+    expect(buildWhatsAppHref("054-123-4567", "שלום", "IL")).toBe(
+      `https://wa.me/972541234567?text=${encodeURIComponent("שלום")}`,
+    );
+    expect(buildWhatsAppHref("+44 7700 900077", "Hello", "US")).toBe(
+      "https://wa.me/447700900077?text=Hello",
+    );
+    expect(buildWhatsAppHref("", "Hi there", "US")).toBe(
+      "https://wa.me/?text=Hi%20there",
+    );
+  });
+
+  it("builds polite follow-up messages without leaking private notes", () => {
+    const msg = buildFollowUpMessage(
+      sampleQuote(),
+      contractor,
+      "https://vela.example/q/abc",
+    );
+    expect(msg).toContain("Hi Maria");
+    expect(msg).toContain("$240.00");
+    expect(msg).toContain("https://vela.example/q/abc");
+    expect(msg).not.toContain("Internal job note");
+    expect(msg).not.toContain("Secret subcontractor note");
+  });
+
+  it("does not duplicate room names in title and subtitle", () => {
+    const roomOnly = sampleQuote({
+      customerName: null,
+      jobTitle: null,
+      customerPhone: null,
+      rooms: [
+        { id: "r1", name: "Living room", privateNote: null },
+        { id: "r2", name: "Garage", privateNote: null },
+      ],
+    });
+    expect(displayQuoteTitle(roomOnly)).toBe("Living room + Garage");
+    expect(displayQuoteSubtitle(roomOnly)).toBe("Garbage disposal swap");
   });
 });

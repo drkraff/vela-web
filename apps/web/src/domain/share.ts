@@ -1,4 +1,3 @@
-import { jsPDF } from "jspdf";
 import type { ContractorProfile, Quote } from "../types/models";
 import {
   computeTaxTotals,
@@ -26,6 +25,39 @@ export function buildSmsHref(phone: string | null | undefined, message: string):
   return `sms:${digits}${sep}body=${encodeURIComponent(message)}`;
 }
 
+/**
+ * Normalize a contractor-entered phone number for wa.me (digits only, E.164 without '+').
+ * Returns empty string if no usable digits were provided so WhatsApp opens the contact picker.
+ */
+export function normalizeWhatsAppDigits(
+  phone: string | null | undefined,
+  countryCode?: "US" | "IL" | null,
+): string {
+  const raw = (phone ?? "").trim();
+  if (!raw) return "";
+  const hasPlus = raw.startsWith("+");
+  const digits = raw.replace(/\D/g, "");
+  if (!digits) return "";
+  if (hasPlus) return digits;
+  if (countryCode === "IL" && digits.startsWith("0") && digits.length >= 9 && digits.length <= 10) {
+    return `972${digits.slice(1)}`;
+  }
+  if (countryCode === "US" && digits.length === 10) {
+    return `1${digits}`;
+  }
+  return digits;
+}
+
+export function buildWhatsAppHref(
+  phone: string | null | undefined,
+  message: string,
+  countryCode?: "US" | "IL" | null,
+): string {
+  const digits = normalizeWhatsAppDigits(phone, countryCode);
+  const encoded = encodeURIComponent(message);
+  return digits ? `https://wa.me/${digits}?text=${encoded}` : `https://wa.me/?text=${encoded}`;
+}
+
 export function buildQuoteShareMessage(
   quote: Quote,
   contractor: ContractorProfile | null,
@@ -40,6 +72,21 @@ export function buildQuoteShareMessage(
   return `${greeting}here is your quote${job} (${totalStr}).${linkPart}`;
 }
 
+export function buildFollowUpMessage(
+  quote: Quote,
+  contractor: ContractorProfile | null,
+  approvalUrl: string | null,
+): string {
+  const payload = toCustomerQuotePayload(quote, contractor);
+  const firstName = payload.customerName?.trim().split(/\s+/)[0] || null;
+  const greeting = firstName ? `Hi ${firstName}, ` : "Hi, ";
+  const job = payload.jobTitle ? ` for ${payload.jobTitle}` : "";
+  const totals = computeTaxTotals(payload.totalCents, payload.vatPercent);
+  const totalStr = formatMoneyCents(totals.totalCents, payload.currencyCode);
+  const linkPart = approvalUrl ? `\nYou can review & approve it here: ${approvalUrl}` : "";
+  return `${greeting}just checking in on the quote${job} (${totalStr}). Let me know if you have any questions!${linkPart}`;
+}
+
 function pdfSafeText(text: string): string {
   // Built-in jsPDF Helvetica uses WinAnsi encoding; replace symbols outside WinAnsi safely.
   return text.replace(/₪/g, "ILS ").replace(/→/g, ">");
@@ -49,11 +96,12 @@ function pdfSafeText(text: string): string {
  * Generates a Vela dark-mode customer-facing PDF strictly from
  * toCustomerQuotePayload (never private notes, photos, or price sources).
  */
-export function buildCustomerQuotePdf(
+export async function buildCustomerQuotePdf(
   quote: Quote,
   contractor: ContractorProfile | null,
   approvalUrl: string | null,
-): Blob {
+): Promise<Blob> {
+  const { jsPDF } = await import("jspdf");
   const payload = toCustomerQuotePayload(quote, contractor);
   const doc = new jsPDF({ unit: "pt", format: "letter" });
   const margin = 36;
@@ -465,7 +513,7 @@ export async function shareOrDownloadPdf(
   contractor: ContractorProfile | null,
   approvalUrl: string | null,
 ): Promise<"shared" | "downloaded"> {
-  const blob = buildCustomerQuotePdf(quote, contractor, approvalUrl);
+  const blob = await buildCustomerQuotePdf(quote, contractor, approvalUrl);
   const safeName = (quote.customerName || quote.jobTitle || "vela-quote")
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")

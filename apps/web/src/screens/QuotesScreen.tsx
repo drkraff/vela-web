@@ -3,6 +3,8 @@ import { useNavigate } from "react-router-dom";
 import {
   Archive,
   Copy,
+  MessageCircle,
+  MessageSquare,
   Mic,
   MoreHorizontal,
   RotateCcw,
@@ -11,6 +13,7 @@ import {
   WifiOff,
 } from "lucide-react";
 import { BottomNav } from "../components/BottomNav";
+import { InstallBanner } from "../components/InstallBanner";
 import { formatMoneyCents } from "../domain/money";
 import {
   daysSinceSent,
@@ -19,6 +22,7 @@ import {
   isFrozenStatus,
   needsFollowUp,
 } from "../domain/quote-logic";
+import { buildFollowUpMessage, buildSmsHref, buildWhatsAppHref } from "../domain/share";
 import { useVelaStore } from "../store/use-vela-store";
 import type { Quote } from "../types/models";
 
@@ -202,6 +206,9 @@ export function QuotesScreen() {
         </button>
       </div>
 
+      {/* Add to Home Screen helper (auto-hides in standalone PWA mode) */}
+      {tab === "active" && <InstallBanner />}
+
       {/* Quotes list */}
       <main className="flex-1 space-y-2.5 px-4">
         {visibleQuotes.length === 0 ? (
@@ -276,27 +283,62 @@ export function QuotesScreen() {
 
                 {/* Follow-up actions */}
                 {tab === "followup" && (
-                  <div className="flex items-center gap-2 border-t border-vela-border px-4 py-2.5">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        void snoozeFollowUp(q.localId);
-                        setToast("Snoozed for 3 days");
-                      }}
-                      className="flex-1 rounded-xl bg-vela-elevated py-2 text-xs font-semibold text-white"
-                    >
-                      Mark followed up
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        void dismissFollowUp(q.localId);
-                        setToast("Follow-up dismissed");
-                      }}
-                      className="rounded-xl px-3 py-2 text-xs font-medium text-vela-muted"
-                    >
-                      Dismiss
-                    </button>
+                  <div className="space-y-2 border-t border-vela-border px-4 py-3">
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const msg = buildFollowUpMessage(q, contractor, q.approvalUrl ?? null);
+                          window.location.href = buildSmsHref(q.customerPhone, msg);
+                          void snoozeFollowUp(q.localId);
+                          setToast("Follow-up opened · snoozed 3 days");
+                        }}
+                        className="flex min-h-[38px] items-center justify-center gap-1.5 rounded-xl bg-vela-accent px-3 text-xs font-semibold text-black active:opacity-90"
+                      >
+                        <MessageSquare className="h-3.5 w-3.5" />
+                        Text follow-up
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const msg = buildFollowUpMessage(q, contractor, q.approvalUrl ?? null);
+                          const href = buildWhatsAppHref(
+                            q.customerPhone,
+                            msg,
+                            contractor?.countryCode ?? null,
+                          );
+                          window.open(href, "_blank", "noopener,noreferrer");
+                          void snoozeFollowUp(q.localId);
+                          setToast("WhatsApp opened · snoozed 3 days");
+                        }}
+                        className="flex min-h-[38px] items-center justify-center gap-1.5 rounded-xl border border-vela-success/35 bg-vela-successSoft px-3 text-xs font-semibold text-vela-success active:opacity-90"
+                      >
+                        <MessageCircle className="h-3.5 w-3.5" />
+                        WhatsApp
+                      </button>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 pt-0.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void snoozeFollowUp(q.localId);
+                          setToast("Snoozed for 3 days");
+                        }}
+                        className="rounded-lg px-2 py-1 text-xs font-medium text-vela-muted hover:text-white"
+                      >
+                        Snooze 3 days
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void dismissFollowUp(q.localId);
+                          setToast("Follow-up dismissed");
+                        }}
+                        className="rounded-lg px-2 py-1 text-xs font-medium text-vela-dim hover:text-white"
+                      >
+                        Dismiss
+                      </button>
+                    </div>
                   </div>
                 )}
 

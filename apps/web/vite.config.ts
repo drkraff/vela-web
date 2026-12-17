@@ -32,9 +32,19 @@ export default defineConfig({
             purpose: "any maskable",
           },
         ],
+        shortcuts: [
+          {
+            name: "Record a quote",
+            short_name: "Record",
+            description: "Jump straight into voice recording a new quote",
+            url: "/record",
+            icons: [{ src: "/icon-192.png", sizes: "192x192", type: "image/png" }],
+          },
+        ],
       },
       workbox: {
         globPatterns: ["**/*.{js,css,html,ico,png,svg,webmanifest}"],
+        globIgnores: ["**/html2canvas*", "**/purify*"],
         navigateFallback: "/index.html",
         navigateFallbackDenylist: [
           /^\/auth/,

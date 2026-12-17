@@ -4,6 +4,7 @@ import { Pause, Play, Square, X } from "lucide-react";
 import { useVelaStore } from "../store/use-vela-store";
 
 const BAR_COUNT = 28;
+const BAR_INDICES = Array.from({ length: BAR_COUNT }, (_, i) => i);
 
 function pickBestAudioMime(): string {
   if (typeof MediaRecorder === "undefined") return "audio/webm";
@@ -34,10 +35,8 @@ export function VoiceRecordScreen() {
     "starting",
   );
   const [seconds, setSeconds] = useState(0);
-  const [bars, setBars] = useState<number[]>(() =>
-    Array.from({ length: BAR_COUNT }, () => 0.18),
-  );
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const barRefs = useRef<Array<HTMLDivElement | null>>([]);
 
   const recorderRef = useRef<MediaRecorder | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -106,19 +105,24 @@ export function VoiceRecordScreen() {
           analyserRef.current = analyser;
 
           const data = new Uint8Array(analyser.frequencyBinCount);
-          const tick = () => {
+          let lastPaint = 0;
+          const tick = (now: number) => {
             if (!active) return;
-            if (recorderRef.current?.state === "recording" && analyserRef.current) {
-              analyserRef.current.getByteFrequencyData(data);
-              const next: number[] = [];
-              for (let i = 0; i < BAR_COUNT; i++) {
-                const idx = Math.floor((i / BAR_COUNT) * data.length);
-                const v = (data[idx] ?? 0) / 255;
-                // Center-weighted symmetry like mockup waveform
-                const centerWeight = 1 - Math.abs(i - BAR_COUNT / 2) / (BAR_COUNT / 1.7);
-                next.push(Math.max(0.12, Math.min(1, v * (0.45 + centerWeight * 0.9))));
+            if (now - lastPaint >= 33) {
+              lastPaint = now;
+              if (recorderRef.current?.state === "recording" && analyserRef.current) {
+                analyserRef.current.getByteFrequencyData(data);
+                for (let i = 0; i < BAR_COUNT; i++) {
+                  const el = barRefs.current[i];
+                  if (!el) continue;
+                  const idx = Math.floor((i / BAR_COUNT) * data.length);
+                  const v = (data[idx] ?? 0) / 255;
+                  const centerWeight = 1 - Math.abs(i - BAR_COUNT / 2) / (BAR_COUNT / 1.7);
+                  const level = Math.max(0.12, Math.min(1, v * (0.45 + centerWeight * 0.9)));
+                  el.style.transform = `scaleY(${level.toFixed(3)})`;
+                  el.style.opacity = String((0.65 + level * 0.35).toFixed(2));
+                }
               }
-              setBars(next);
             }
             rafRef.current = requestAnimationFrame(tick);
           };
@@ -248,16 +252,20 @@ export function VoiceRecordScreen() {
           </div>
         ) : (
           <>
-            {/* Live Waveform */}
-            <div className="my-10 flex h-16 w-full max-w-[300px] items-center justify-center gap-[5px]">
-              {bars.map((val, idx) => (
+            {/* Live Waveform (GPU-composited scaleY via refs — 0 React re-renders/sec) */}
+            <div
+              className={`my-10 flex h-16 w-full max-w-[300px] items-center justify-center gap-[5px] transition-opacity ${
+                state === "paused" ? "opacity-35" : "opacity-100"
+              }`}
+            >
+              {BAR_INDICES.map((idx) => (
                 <div
                   key={idx}
-                  style={{
-                    height: `${Math.round(val * 100)}%`,
-                    opacity: state === "paused" ? 0.35 : 0.65 + val * 0.35,
+                  ref={(el) => {
+                    barRefs.current[idx] = el;
                   }}
-                  className="w-[4px] rounded-full bg-gradient-to-t from-vela-accent to-vela-warning transition-all duration-75"
+                  style={{ transform: "scaleY(0.18)" }}
+                  className="h-full w-[4px] origin-center rounded-full bg-gradient-to-t from-vela-accent to-vela-warning will-change-transform"
                 />
               ))}
             </div>

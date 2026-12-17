@@ -1,9 +1,14 @@
 import { useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
-import { Check, ChevronLeft, FileDown, Link2, MessageSquare } from "lucide-react";
+import { Check, ChevronLeft, FileDown, Link2, MessageCircle, MessageSquare } from "lucide-react";
 import { computeTaxTotals, formatMoneyCents, taxLabelForCountry } from "../domain/money";
 import { displayQuoteTitle, quoteTotalCents } from "../domain/quote-logic";
-import { buildQuoteShareMessage, buildSmsHref, shareOrDownloadPdf } from "../domain/share";
+import {
+  buildQuoteShareMessage,
+  buildSmsHref,
+  buildWhatsAppHref,
+  shareOrDownloadPdf,
+} from "../domain/share";
 import { useVelaStore } from "../store/use-vela-store";
 
 export function SendQuoteScreen() {
@@ -19,7 +24,7 @@ export function SendQuoteScreen() {
 
   const [phone, setPhone] = useState(quote?.customerPhone ?? "");
   const [phoneSaved, setPhoneSaved] = useState(Boolean(quote?.customerPhone));
-  const [busy, setBusy] = useState<null | "text" | "copy" | "pdf">(null);
+  const [busy, setBusy] = useState<null | "text" | "whatsapp" | "copy" | "pdf">(null);
   const [askMarkSent, setAskMarkSent] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -70,6 +75,26 @@ export function SendQuoteScreen() {
       setAskMarkSent(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not prepare quote link.");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleWhatsAppQuote() {
+    setError(null);
+    setBusy("whatsapp");
+    try {
+      const url = await ensureApprovalUrl();
+      const body = buildQuoteShareMessage(
+        { ...currentQuote, customerPhone: phone.trim() || null },
+        contractor,
+        url,
+      );
+      const href = buildWhatsAppHref(phone, body, contractor?.countryCode ?? null);
+      window.open(href, "_blank", "noopener,noreferrer");
+      setAskMarkSent(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not prepare WhatsApp message.");
     } finally {
       setBusy(null);
     }
@@ -224,7 +249,7 @@ export function SendQuoteScreen() {
         )}
       </div>
 
-      {/* Bottom Send actions matching Mockup Screen 7 */}
+      {/* Bottom Send actions matching Mockup Screen 7 + WhatsApp */}
       <div className="mt-8 space-y-3">
         <button
           type="button"
@@ -238,6 +263,20 @@ export function SendQuoteScreen() {
             : firstName
               ? `Text quote to ${firstName}`
               : "Text quote"}
+        </button>
+
+        <button
+          type="button"
+          disabled={busy !== null}
+          onClick={() => void handleWhatsAppQuote()}
+          className="flex min-h-[50px] w-full items-center justify-center gap-2 rounded-2xl border border-vela-success/35 bg-vela-successSoft text-[15px] font-semibold text-vela-success active:opacity-90 disabled:opacity-50"
+        >
+          <MessageCircle className="h-5 w-5" />
+          {busy === "whatsapp"
+            ? "Opening WhatsApp…"
+            : firstName
+              ? `Send via WhatsApp to ${firstName}`
+              : "Send via WhatsApp"}
         </button>
 
         <div className="grid grid-cols-2 gap-3">

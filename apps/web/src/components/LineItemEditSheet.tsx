@@ -167,13 +167,13 @@ export function LineItemEditSheet({
               placeholder="Item name"
               className="w-full bg-transparent text-[20px] font-bold text-white placeholder-vela-dim focus:outline-none"
             />
-            <div className="no-scrollbar mt-1.5 flex items-center gap-1.5 overflow-x-auto pb-1">
+            <div className="mt-2 flex flex-wrap items-center gap-1.5 pb-1">
               {unitsForSystem(unitSystem).map((u) => (
                 <button
                   key={u.value}
                   type="button"
                   onClick={() => setUnit(u.value)}
-                  className={`shrink-0 rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-colors ${
+                  className={`rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors ${
                     unit === u.value
                       ? "bg-vela-elevated text-white border border-vela-borderStrong"
                       : "text-vela-dim hover:text-vela-muted"

@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { AlertTriangle, Check, Loader2, RefreshCw } from "lucide-react";
+import { SavedAudioPlayer } from "../components/SavedAudioPlayer";
 import { velaDb } from "../db/vela-db";
 import { useVelaStore } from "../store/use-vela-store";
 
@@ -76,6 +77,7 @@ export function BuildingQuoteScreen() {
               <AlertTriangle className="h-5 w-5 shrink-0" />
               <span className="text-sm font-semibold">Voice processing failed</span>
             </div>
+            {id && <SavedAudioPlayer quoteLocalId={id} label="Listen to your recording" />}
             <div className="flex gap-2.5 pt-2">
               <button
                 type="button"

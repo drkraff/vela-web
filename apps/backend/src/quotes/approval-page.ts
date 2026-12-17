@@ -398,23 +398,45 @@ export function classifyApprovalRow(
   return { kind: "open", page };
 }
 
-const PAGE_STYLE = `body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;color:#111;margin:0 auto;padding:20px 16px 48px;max-width:640px;line-height:1.4}
-h1{font-size:1.5rem;margin:0 0 4px}
-.trade{color:#555;margin:0 0 16px}
-.assumptions{margin:0 0 20px}
-.assumptions h2{font-size:.8rem;letter-spacing:.02em;text-transform:uppercase;color:#555;margin:0 0 6px}
-.sentence{white-space:pre-wrap;margin:0}
-table{width:100%;border-collapse:collapse}
-th,td{text-align:left;padding:10px 4px;border-bottom:1px solid #ddd;vertical-align:top}
-th.num,td.num{text-align:right;white-space:nowrap}
-tr.room td{background:#f6f6f6;font-weight:700}
-.total{display:flex;justify-content:space-between;font-size:1.25rem;font-weight:700;margin:16px 0 24px}
-.actions{display:flex;flex-direction:column;gap:12px}
-button{appearance:none;width:100%;min-height:48px;font-size:1.05rem;border-radius:10px;font-weight:700}
-.approve{background:#146c43;color:#fff;border:0}
-.decline{background:#fff;color:#111;border:1px solid #111}
-.decision{font-size:1.1rem;font-weight:700;margin:0 0 16px}
-.neutral{font-size:1.15rem;margin:24px 0}`;
+const PAGE_STYLE = `*{box-sizing:border-box}
+body{font-family:-apple-system,BlinkMacSystemFont,Inter,"Segoe UI",Helvetica,Arial,sans-serif;background:#0F0F0F;color:#fff;margin:0;padding:0 16px 56px;line-height:1.45;-webkit-font-smoothing:antialiased}
+.bar{position:fixed;top:0;left:0;right:0;height:4px;background:#FF6B2C;z-index:10}
+.wrap{max-width:560px;margin:0 auto;padding-top:24px}
+.hero{background:#181818;border:1px solid #2E2E2E;border-radius:18px;padding:20px;margin-bottom:20px}
+.hero-top{display:flex;justify-content:space-between;align-items:flex-start;gap:12px}
+h1{font-size:1.45rem;font-weight:700;letter-spacing:-0.02em;margin:0;color:#fff}
+.trade{display:inline-block;margin:8px 0 0;padding:3px 10px;border-radius:999px;background:rgba(255,107,44,.14);border:1px solid rgba(255,107,44,.32);color:#FF7D45;font-size:.72rem;font-weight:700;letter-spacing:.04em;text-transform:uppercase}
+.hero-meta{text-align:right;flex-shrink:0}
+.eyebrow{font-size:.7rem;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:#FF6B2C;margin:0 0 4px}
+.hero-total{font-size:1.35rem;font-weight:700;color:#fff;font-variant-numeric:tabular-nums;margin:0}
+.prepared{margin-top:14px;padding-top:12px;border-top:1px solid #2E2E2E}
+.prepared-label{font-size:.68rem;font-weight:700;letter-spacing:.07em;text-transform:uppercase;color:#7A7A7A;margin:0 0 2px}
+.prepared-name{font-size:1rem;font-weight:600;color:#fff;margin:0}
+.decision{padding:14px 16px;border-radius:14px;font-size:.95rem;font-weight:600;margin:0 0 18px;border:1px solid rgba(111,207,151,.35);background:rgba(111,207,151,.12);color:#6FCF97}
+.decision.declined{border-color:rgba(227,93,93,.35);background:rgba(227,93,93,.12);color:#E35D5D}
+.room-head{display:flex;justify-content:space-between;align-items:center;margin:20px 2px 10px;font-size:.74rem;font-weight:700;letter-spacing:.07em;text-transform:uppercase;color:#A8A8A8}
+.cards{display:flex;flex-direction:column;gap:8px}
+.card{display:flex;justify-content:space-between;align-items:center;gap:12px;background:#1E1E1E;border:1px solid #2E2E2E;border-radius:16px;padding:14px 16px}
+.card-main{min-width:0;flex:1}
+.card-name{font-size:1rem;font-weight:600;color:#fff;margin:0}
+.card-sub{font-size:.82rem;color:#A8A8A8;margin:3px 0 0;font-variant-numeric:tabular-nums}
+.card-amt{font-size:1.05rem;font-weight:700;color:#fff;white-space:nowrap;font-variant-numeric:tabular-nums}
+.summary{background:#181818;border:1px solid #3F3F3F;border-left:4px solid #FF6B2C;border-radius:16px;padding:16px 18px;margin:20px 0}
+.total-row{display:flex;justify-content:space-between;align-items:baseline;font-size:.92rem;color:#A8A8A8;margin:0 0 8px;font-variant-numeric:tabular-nums}
+.total{display:flex;justify-content:space-between;align-items:baseline;font-size:1.35rem;font-weight:700;color:#fff;margin:6px 0 0;padding-top:10px;border-top:1px solid #2E2E2E;font-variant-numeric:tabular-nums}
+.total.solo{margin:0;padding-top:0;border-top:0}
+.total-label{font-size:.82rem;font-weight:700;letter-spacing:.07em;text-transform:uppercase;color:#A8A8A8}
+.assumptions{background:#181818;border:1px solid #2E2E2E;border-radius:16px;padding:14px 16px;margin:0 0 12px}
+.assumptions h2{font-size:.72rem;font-weight:700;letter-spacing:.07em;text-transform:uppercase;color:#A8A8A8;margin:0 0 6px}
+.sentence{white-space:pre-wrap;margin:0;font-size:.92rem;color:#E5E5E5}
+.actions{display:flex;flex-direction:column;gap:10px;margin-top:22px}
+.actions form{margin:0}
+button{appearance:none;width:100%;min-height:52px;font-size:1rem;border-radius:14px;font-weight:700;cursor:pointer;font-family:inherit}
+.approve{background:#FF6B2C;color:#0F0F0F;border:0}
+.decline{background:#1E1E1E;color:#A8A8A8;border:1px solid #2E2E2E}
+.neutral-card{background:#181818;border:1px solid #2E2E2E;border-radius:18px;padding:28px 20px;margin:48px 0;text-align:center}
+.neutral{font-size:1.05rem;color:#E5E5E5;margin:0}
+.foot{margin-top:32px;padding-top:14px;border-top:1px solid #222;text-align:center;font-size:.75rem;color:#7A7A7A}`;
 
 function htmlDocument(title: string, main: string): string {
   return `<!DOCTYPE html>
@@ -423,11 +445,16 @@ function htmlDocument(title: string, main: string): string {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="${APPROVAL_REFERRER_POLICY}">
+<meta name="theme-color" content="#0F0F0F">
 <title>${escapeHtml(title)}</title>
 <style>${PAGE_STYLE}</style>
 </head>
 <body>
+<div class="bar"></div>
+<main class="wrap">
 ${main}
+<footer class="foot">Prepared with Vela</footer>
+</main>
 </body>
 </html>
 `;
@@ -436,21 +463,21 @@ ${main}
 export function renderNotFoundPage(): string {
   return htmlDocument(
     "Quote",
-    `<p class="neutral">${escapeHtml(APPROVAL_NOT_FOUND_MESSAGE)}</p>`,
+    `<div class="neutral-card"><p class="neutral">${escapeHtml(APPROVAL_NOT_FOUND_MESSAGE)}</p></div>`,
   );
 }
 
 export function renderExpiredPage(): string {
   return htmlDocument(
     "Quote",
-    `<p class="neutral">${escapeHtml(APPROVAL_EXPIRED_MESSAGE)}</p>`,
+    `<div class="neutral-card"><p class="neutral">${escapeHtml(APPROVAL_EXPIRED_MESSAGE)}</p></div>`,
   );
 }
 
 export function renderUpdatedPage(): string {
   return htmlDocument(
     "Quote",
-    `<p class="neutral">${escapeHtml(APPROVAL_UPDATED_MESSAGE)}</p>`,
+    `<div class="neutral-card"><p class="neutral">${escapeHtml(APPROVAL_UPDATED_MESSAGE)}</p></div>`,
   );
 }
 
@@ -487,46 +514,67 @@ function groupApprovalLines(
   return sections;
 }
 
-function renderLineRow(line: ApprovalPageLine): string {
-  return `<tr>
-<td>${escapeHtml(line.name)}</td>
-<td class="num">${escapeHtml(line.quantityLabel)}</td>
-<td class="num">${escapeHtml(line.unitPriceLabel)}</td>
-<td class="num">${escapeHtml(line.amountLabel)}</td>
-</tr>`;
+function renderLineCard(line: ApprovalPageLine): string {
+  const detail = line.unitPriceLabel
+    ? `${line.quantityLabel} × ${line.unitPriceLabel}`
+    : line.quantityLabel;
+  return `<div class="card">
+<div class="card-main">
+<p class="card-name">${escapeHtml(line.name)}</p>
+<p class="card-sub">${escapeHtml(detail)}</p>
+</div>
+${line.amountLabel ? `<div class="card-amt">${escapeHtml(line.amountLabel)}</div>` : ""}
+</div>`;
 }
 
 function renderQuoteBody(page: ApprovalPageModel, decisionHtml: string, actionsHtml: string): string {
   const title = page.contractorName ?? "Quote";
   const trade = page.trade ? `<p class="trade">${escapeHtml(page.trade)}</p>` : "";
+  const prepared = page.customerName
+    ? `<div class="prepared"><p class="prepared-label">Prepared for</p><p class="prepared-name">${escapeHtml(page.customerName)}</p></div>`
+    : "";
   const sentence = page.clientSentence
     ? `<section class="assumptions"><h2>Note</h2><p class="sentence">${escapeHtml(page.clientSentence)}</p></section>`
     : "";
   const excluded = page.exclusions
     ? `<section class="assumptions"><h2>Not included</h2><p class="sentence">${escapeHtml(page.exclusions)}</p></section>`
     : "";
-  const vat = page.vatLabel != null && page.vatPercent != null
-    ? `<p class="total"><span>${escapeHtml(page.taxLabel)} ${formatVatPercent(page.vatPercent)}%</span><span>${escapeHtml(page.vatLabel)}</span></p>`
+  const hasTax = page.vatLabel != null && page.vatPercent != null;
+  const subtotalHtml = hasTax
+    ? `<p class="total-row"><span>Subtotal</span><span>${escapeHtml(page.subtotalLabel)}</span></p>`
     : "";
-  const rows = groupApprovalLines(page.lines).map((section) => {
+  const vatHtml = hasTax
+    ? `<p class="total-row"><span>${escapeHtml(page.taxLabel)} ${formatVatPercent(page.vatPercent!)}%</span><span>${escapeHtml(page.vatLabel!)}</span></p>`
+    : "";
+  const sectionsHtml = groupApprovalLines(page.lines).map((section) => {
     const heading = section.heading
-      ? `<tr class="room"><td colspan="4">${escapeHtml(section.heading)}</td></tr>`
+      ? `<div class="room-head"><span>${escapeHtml(section.heading)}</span></div>`
       : "";
-    return heading + section.lines.map(renderLineRow).join("");
+    return `${heading}<div class="cards">${section.lines.map(renderLineCard).join("")}</div>`;
   }).join("");
   return htmlDocument(
     title,
-    `<h1>${escapeHtml(title)}</h1>
+    `<header class="hero">
+<div class="hero-top">
+<div>
+<h1>${escapeHtml(title)}</h1>
 ${trade}
+</div>
+<div class="hero-meta">
+<p class="eyebrow">Estimate</p>
+<p class="hero-total">${escapeHtml(page.totalLabel)}</p>
+</div>
+</div>
+${prepared}
+</header>
 ${decisionHtml}
+${sectionsHtml}
+<section class="summary">
+${subtotalHtml}
+${vatHtml}
+<p class="total${hasTax ? "" : " solo"}"><span class="total-label">Total</span><span>${escapeHtml(page.totalLabel)}</span></p>
+</section>
 ${sentence}
-<table>
-<thead><tr><th>Item</th><th class="num">Qty</th><th class="num">Price</th><th class="num">Amount</th></tr></thead>
-<tbody>${rows}</tbody>
-</table>
-${page.vatLabel != null ? `<p class="total"><span>Subtotal</span><span>${escapeHtml(page.subtotalLabel)}</span></p>` : ""}
-${vat}
-<p class="total"><span>Total</span><span>${escapeHtml(page.totalLabel)}</span></p>
 ${excluded}
 ${actionsHtml}`,
   );
@@ -568,7 +616,7 @@ export function renderApprovalView(view: ApprovalView): ApprovalHttpResult {
       status: 200,
       html: renderQuoteBody(
         view.page,
-        `<p class="decision">${escapeHtml(`You declined this quote.${when}`)}</p>`,
+        `<p class="decision declined">${escapeHtml(`You declined this quote.${when}`)}</p>`,
         "",
       ),
     };

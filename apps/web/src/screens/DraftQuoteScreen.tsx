@@ -15,6 +15,7 @@ import {
   X,
 } from "lucide-react";
 import { LineItemEditSheet } from "../components/LineItemEditSheet";
+import { SavedAudioPlayer } from "../components/SavedAudioPlayer";
 import { formatMoneyCents, formatQuantity, unitShortLabel } from "../domain/money";
 import {
   confidenceTier,
@@ -416,6 +417,16 @@ export function DraftQuoteScreen() {
           e.target.value = "";
         }}
       />
+
+      {/* Saved audio playback when editing an ai_failed quote manually */}
+      {currentQuote.status === "ai_failed" && (
+        <div className="mx-4 mb-3">
+          <SavedAudioPlayer
+            quoteLocalId={currentQuote.localId}
+            label="Play recording while you enter lines"
+          />
+        </div>
+      )}
 
       {/* SYNC-05 Review before sending banner */}
       {currentQuote.needsReviewConflict && (

@@ -435,6 +435,7 @@ interface VelaState {
 }
 
 let syncSingleFlight: Promise<void> | null = null;
+let networkListenersBound = false;
 
 function toPutBody(quote: Quote) {
   return {
@@ -539,7 +540,8 @@ export const useVelaStore = create<VelaState>((set, get) => {
         void get().logout();
       });
 
-      if (typeof window !== "undefined") {
+      if (typeof window !== "undefined" && !networkListenersBound) {
+        networkListenersBound = true;
         window.addEventListener("online", () => {
           set({ isOnline: true });
           void get().processSyncQueue();
