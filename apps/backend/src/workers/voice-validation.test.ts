@@ -598,6 +598,32 @@ describe('voice quantity source', () => {
     assert.equal(hours.lineItems[0]?.quantity, 2);
     assert.equal(hours.lineItems[0]?.quantitySource, 'heard');
   });
+
+  it('links by exact catalog name when the model omits or mangles catalogItemId', () => {
+    const built = buildVoiceLineItems(
+      [
+        { name: 'light switch replacement', quantity: 2, unit: 'each', confidence: 0.9 },
+        { catalogItemId: 'bad-uuid', name: 'Outlet Installation', quantity: 1, unit: 'each', spokenUnitPriceCents: 4000, confidence: 0.9 },
+      ],
+      catalog,
+    );
+    assert.equal(built[0]?.catalogItemId, 'cat-1');
+    assert.equal(built[0]?.catalogUnitPriceCents, 7500);
+    assert.equal(built[1]?.catalogItemId, 'cat-2');
+    assert.equal(built[1]?.spokenUnitPriceCents, 4000);
+
+    const { lineItems } = validateAndBuildLineItems(
+      [
+        { name: 'light switch replacement', quantity: 2, unit: 'each', confidence: 0.9 },
+        { catalogItemId: 'bad-uuid', name: 'Outlet Installation', quantity: 1, unit: 'each', spokenUnitPriceCents: 4000, confidence: 0.9 },
+      ],
+      catalog,
+    );
+    assert.equal(lineItems[0]?.unitPriceCents, 7500);
+    assert.equal(lineItems[0]?.priceSource, 'catalog');
+    assert.equal(lineItems[1]?.unitPriceCents, 4000);
+    assert.equal(lineItems[1]?.priceSource, 'spoken');
+  });
 });
 
 describe('filterUuidCatalogIds', () => {

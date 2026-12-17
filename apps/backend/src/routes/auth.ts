@@ -57,7 +57,7 @@ router.post("/register", authLimiter, async (req: Request, res: Response): Promi
   try {
     const body = req.body as RegisterBody;
     const { password, displayName } = body;
-    const email = typeof body.email === "string" ? body.email.trim() : "";
+    const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
     const phoneRaw = typeof body.phone === "string" ? body.phone.trim() : "";
 
     // Validate: password required, at least one of email or phone
@@ -151,7 +151,7 @@ router.post("/login", authLimiter, async (req: Request, res: Response): Promise<
         ? await query(
             `SELECT id, email, phone, display_name, trade, hourly_rate_cents, markup_percent, currency_code, unit_system, vat_percent, country_code, password_hash
              FROM contractors
-             WHERE email = $1
+             WHERE LOWER(email) = LOWER($1)
              LIMIT 1`,
             [identifier.value]
           )

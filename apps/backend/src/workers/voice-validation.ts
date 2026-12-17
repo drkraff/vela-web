@@ -196,15 +196,27 @@ export function buildVoiceLineItems(
   const validCatalogMap = new Map<string, CatalogItemRow>(
     validCatalogItems.map((item) => [item.id, item]),
   );
+  // Exact case-insensitive name index so a catalog item still links cleanly
+  // when the model copies its exact catalog name but omits/mangles the UUID.
+  const catalogByExactName = new Map<string, CatalogItemRow | null>();
+  for (const item of validCatalogItems) {
+    const key = item.name.trim().toLowerCase();
+    if (!key) continue;
+    catalogByExactName.set(key, catalogByExactName.has(key) ? null : item);
+  }
 
   const lines: BuiltVoiceLine[] = [];
   for (const item of aiItems) {
-    const catalogId =
-      typeof item.catalogItemId === "string" && validCatalogMap.has(item.catalogItemId)
-        ? item.catalogItemId
-        : null;
-    const catalogItem = catalogId ? validCatalogMap.get(catalogId) : undefined;
     const spokenName = parseVoiceName(item.name);
+    let catalogItem: CatalogItemRow | undefined =
+      typeof item.catalogItemId === "string" ? validCatalogMap.get(item.catalogItemId) : undefined;
+    if (!catalogItem && spokenName) {
+      const byName = catalogByExactName.get(spokenName.trim().toLowerCase());
+      if (byName) {
+        catalogItem = byName;
+      }
+    }
+    const catalogId = catalogItem ? catalogItem.id : null;
     const name = catalogItem?.name ?? spokenName;
     if (!name) {
       continue;

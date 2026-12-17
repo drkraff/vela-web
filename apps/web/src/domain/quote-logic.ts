@@ -118,10 +118,13 @@ export function displayQuoteTitle(quote: Quote): string {
 }
 
 export function displayQuoteSubtitle(quote: Quote): string {
+  const hasExplicitTitle = Boolean(
+    quote.customerName?.trim() || quote.jobTitle?.trim() || quote.customerPhone?.trim(),
+  );
   if (quote.jobTitle?.trim() && quote.customerName?.trim()) {
     return quote.jobTitle.trim();
   }
-  if (quote.rooms.length > 0) {
+  if (hasExplicitTitle && quote.rooms.length > 0) {
     return quote.rooms.map((r) => r.name).join(" + ");
   }
   if (quote.lineItems.length > 0) {

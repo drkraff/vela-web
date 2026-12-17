@@ -552,4 +552,44 @@ describe("Hebrew spoken lines", () => {
     assert.equal(half.lineItems[0]?.unitPriceCents, SAVED_HOURLY_CENTS);
     assert.equal(half.lineItems[0]?.priceSource, "computed");
   });
+
+  it("rescues spoken prices on multi-item catalog quotes despite shared install/replace verbs", () => {
+    const transcript =
+      "Panel and outlet work for a residential remodel. In the living room, install four recessed lights at 85 dollars each, replace three wall outlets at 40 dollars each, and install one dimmer switch. In the garage, run 30 feet of Romex cable at 4 dollars a foot and install one 20-amp breaker for 95 dollars. Plus two and a half hours of labor. Not included: drywall repair or painting.";
+    const extracted: AILineItem[] = [
+      { name: "Recessed Lighting", quantity: 4, unit: "each", confidence: 0.95, room: "living room" },
+      { name: "Outlet Install", quantity: 3, unit: "each", confidence: 0.95, room: "living room" },
+      { name: "Switch Replacement", quantity: 1, unit: "each", confidence: 0.95, room: "living room" },
+      { name: "Romex cable", quantity: 30, unit: "foot", confidence: 0.95, room: "garage" },
+      { name: "Circuit Breaker Replace", quantity: 1, unit: "each", confidence: 0.95, room: "garage" },
+      { name: "Labor", quantity: 2.5, unit: "hour", confidence: 0.95 },
+    ];
+    const supplemented = supplementSpokenExtract(transcript, extracted, 2.5);
+    const catalog = [
+      { id: "cat-recessed", name: "Recessed Lighting", unit: "each", unit_price_cents: 15000 },
+      { id: "cat-outlet", name: "Outlet Install", unit: "each", unit_price_cents: 17500 },
+      { id: "cat-switch", name: "Switch Replacement", unit: "each", unit_price_cents: 8500 },
+      { id: "cat-breaker", name: "Circuit Breaker Replace", unit: "each", unit_price_cents: 25000 },
+    ];
+    const { lineItems } = validateAndBuildLineItems(supplemented.items, catalog, {
+      hourlyRateCents: 2000,
+      spokenHours: supplemented.spokenHours,
+      transcript,
+    });
+
+    const byName = new Map(lineItems.map((l) => [l.name, l]));
+    assert.equal(byName.get("Recessed Lighting")?.unitPriceCents, 8500);
+    assert.equal(byName.get("Recessed Lighting")?.priceSource, "spoken");
+    assert.equal(byName.get("Recessed Lighting")?.catalogItemId, "cat-recessed");
+    assert.equal(byName.get("Outlet Install")?.unitPriceCents, 4000);
+    assert.equal(byName.get("Outlet Install")?.priceSource, "spoken");
+    assert.equal(byName.get("Switch Replacement")?.unitPriceCents, 8500);
+    assert.equal(byName.get("Switch Replacement")?.priceSource, "catalog");
+    assert.equal(byName.get("Romex cable")?.unitPriceCents, 400);
+    assert.equal(byName.get("Romex cable")?.priceSource, "spoken");
+    assert.equal(byName.get("Circuit Breaker Replace")?.unitPriceCents, 9500);
+    assert.equal(byName.get("Circuit Breaker Replace")?.priceSource, "spoken");
+    assert.equal(byName.get("Labor")?.unitPriceCents, 2000);
+    assert.equal(byName.get("Labor")?.priceSource, "computed");
+  });
 });

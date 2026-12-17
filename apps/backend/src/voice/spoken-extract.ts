@@ -33,6 +33,64 @@ function centsFromAmount(raw: string): number | null {
   return cents;
 }
 
+const GENERIC_MATCH_WORDS = new Set([
+  "install",
+  "installation",
+  "replace",
+  "replacement",
+  "repair",
+  "mount",
+  "remove",
+  "reset",
+  "swap",
+  "pull",
+  "upgrade",
+  "service",
+  "work",
+  "call",
+  "unit",
+  "line",
+  "item",
+  "plus",
+  "with",
+  "from",
+  "into",
+  "that",
+  "this",
+  "them",
+  "then",
+  "also",
+  "each",
+  "every",
+  "about",
+  "around",
+  "dollar",
+  "buck",
+  "shekel",
+  "four",
+  "three",
+  "five",
+  "six",
+  "seven",
+  "eight",
+  "nine",
+  "ten",
+  "room",
+  "living",
+  "kitchen",
+  "bath",
+  "bathroom",
+  "master",
+  "garage",
+  "bedroom",
+  "basement",
+  "attic",
+  "hallway",
+  "wall",
+  "ceiling",
+  "floor",
+]);
+
 function stem(token: string): string {
   return token.length > 3 && token.endsWith("s") ? token.slice(0, -1) : token;
 }
@@ -46,17 +104,33 @@ function tokens(value: string): string[] {
     .filter((token) => token.length >= 4);
 }
 
+function contentTokens(value: string): string[] {
+  const all = tokens(value);
+  const specific = all.filter((token) => !GENERIC_MATCH_WORDS.has(token));
+  return specific.length > 0 ? specific : all;
+}
+
 function isHourLine(item: AILineItem): boolean {
   return parseCatalogUnit(item.unit) === "hour";
 }
 
-function namesMatch(lineName: string, phrase: string): boolean {
-  const phraseTokens = tokens(phrase);
+function nameMatchScore(lineName: string, phrase: string): number {
+  const phraseTokens = contentTokens(phrase);
   if (phraseTokens.length === 0) {
-    return false;
+    return 0;
   }
-  const lineTokens = new Set(tokens(lineName));
-  return phraseTokens.some((token) => lineTokens.has(token));
+  const lineTokens = new Set(contentTokens(lineName));
+  let score = 0;
+  for (const token of phraseTokens) {
+    if (lineTokens.has(token)) {
+      score += 1;
+    }
+  }
+  return score;
+}
+
+function namesMatch(lineName: string, phrase: string): boolean {
+  return nameMatchScore(lineName, phrase) > 0;
 }
 
 function cleanLumpName(raw: string): string {
@@ -523,14 +597,24 @@ function materialLines(items: AILineItem[]): AILineItem[] {
 
 function lineForPhrase(items: AILineItem[], phrase: string): AILineItem | null {
   const materials = materialLines(items);
-  const named = materials.filter((item) => namesMatch(item.name ?? "", phrase));
-  if (named.length === 1) {
-    return named[0]!;
+  let bestScore = 0;
+  let best: AILineItem[] = [];
+  for (const item of materials) {
+    const score = nameMatchScore(item.name ?? "", phrase);
+    if (score > bestScore) {
+      bestScore = score;
+      best = [item];
+    } else if (score > 0 && score === bestScore) {
+      best.push(item);
+    }
+  }
+  if (best.length === 1) {
+    return best[0]!;
   }
   if (phrase.trim() === "" && materials.length === 1) {
     return materials[0]!;
   }
-  if (named.length === 0 && materials.length === 1) {
+  if (best.length === 0 && materials.length === 1) {
     return materials[0]!;
   }
   return null;
@@ -561,13 +645,27 @@ function lineForSpokenPrice(
   return lineForPhrase(items, phrase);
 }
 
+/** Keep only the clause immediately preceding an amount so earlier items do not bleed in. */
+function narrowClauseBefore(text: string, start: number): string {
+  const raw = text.slice(Math.max(0, start - 80), start);
+  const byPunct = raw.split(/[.,;]/).pop() ?? raw;
+  const andParts = byPunct.split(/\band\b/i);
+  if (andParts.length > 1) {
+    const tail = andParts[andParts.length - 1] ?? "";
+    if (contentTokens(tail).length > 0) {
+      return tail.trim();
+    }
+  }
+  return byPunct.trim();
+}
+
 function phraseAroundAmount(text: string, start: number, end: number): string {
   const after = text.slice(end, Math.min(text.length, end + 48));
   const named = after.match(/^\s*(?:for|on)\s+([^,]+)/i);
   if (named?.[1]) {
     return (named[1].split(/\band\b/i)[0] ?? named[1]).trim();
   }
-  return text.slice(Math.max(0, start - 48), start);
+  return narrowClauseBefore(text, start);
 }
 
 function attachSpokenAmount(
@@ -611,18 +709,18 @@ export function supplementSpokenExtract(
   const consumed: Span[] = [];
 
   const eachRe = new RegExp(
-    String.raw`([a-z][a-z0-9\s]{0,40}?)?\s*\$?\s*(\d+(?:\.\d+)?)\s*${CURRENCY}?\s*each\b`,
+    String.raw`(?:\$\s*)?(\d+(?:\.\d+)?)\s*(?:${CURRENCY}\s*)?each\b`,
     "gi",
   );
   for (const match of text.matchAll(eachRe)) {
     const start = match.index ?? 0;
     const end = start + match[0].length;
-    const cents = centsFromAmount(match[2] ?? "");
+    const cents = centsFromAmount(match[1] ?? "");
     if (cents == null) {
       continue;
     }
     consumed.push({ start, end });
-    const phrase = (match[1] ?? "").replace(/\b(are|is|at|for|the|a|an)\b/g, " ");
+    const phrase = narrowClauseBefore(text, start).replace(/\b(are|is|at|for|the|a|an)\b/g, " ");
     const line = lineForPhrase(next, phrase);
     if (line) {
       setSpokenPrice(line, cents);

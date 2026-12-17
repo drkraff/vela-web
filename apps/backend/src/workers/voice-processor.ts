@@ -8,7 +8,7 @@ import {
   parseSignupMarkupPercent,
   parseSpokenHours,
 } from './voice-price-attach.js';
-import { filterUuidCatalogIds, validateAndBuildLineItemsAsync } from './voice-validation.js';
+import { validateAndBuildLineItemsAsync } from './voice-validation.js';
 import type { CatalogItemRow, ValidatedLineItem } from './voice-validation.js';
 import { resolveWhisperLanguage } from './whisper-language.js';
 import { startAiProcessingReaper } from './ai-processing-reaper.js';
@@ -131,7 +131,7 @@ async function processVoiceJob(job: Job<VoiceJobData>): Promise<void> {
     // transcribed as English.
     const [catalogResult, tradeResult] = await Promise.all([
       query(
-        `SELECT id, name, unit FROM catalog_items WHERE contractor_id = $1 AND is_archived = false`,
+        `SELECT id, name, unit, unit_price_cents FROM catalog_items WHERE contractor_id = $1 AND is_archived = false`,
         [contractorId]
       ),
       query(
@@ -139,7 +139,12 @@ async function processVoiceJob(job: Job<VoiceJobData>): Promise<void> {
         [contractorId]
       ),
     ]);
-    const catalogItems = catalogResult.rows as Array<{ id: string; name: string; unit: string }>;
+    const catalogRows = catalogResult.rows as CatalogItemRow[];
+    const catalogItems = catalogRows.map((row) => ({
+      id: row.id,
+      name: row.name,
+      unit: row.unit ?? 'each',
+    }));
     const contractorRow = tradeResult.rows[0] as
       | {
           trade?: string | null;
@@ -235,27 +240,12 @@ async function processVoiceJob(job: Job<VoiceJobData>): Promise<void> {
     clientSentence = customerCopy.clientSentence;
     exclusions = customerCopy.exclusions;
 
-    // g) Validate catalog IDs — only UUID-shaped values may hit the uuid column.
-    const aiItemIds = filterUuidCatalogIds(
-      aiItems
-        .map((i) => i.catalogItemId)
-        .filter((id): id is string => typeof id === 'string'),
-    );
-    let validCatalogItems: CatalogItemRow[] = [];
-    if (aiItemIds.length > 0) {
-      const validationResult = await query(
-        `SELECT id, name, unit, unit_price_cents FROM catalog_items WHERE contractor_id = $1 AND id = ANY($2::uuid[]) AND is_archived = false`,
-        [contractorId, aiItemIds]
-      );
-      validCatalogItems = validationResult.rows as CatalogItemRow[];
-    }
-
-    // h-i) Build catalog + adhoc lines, then attach prices
+    // g-i) Build catalog + adhoc lines (matching by UUID or exact catalog name), then attach prices
     // (spoken sell → catalog SKU → exact rate-card → computed labor →
     //  computed material cost×markup → blank)
     const { lineItems, totalCents } = await validateAndBuildLineItemsAsync(
       aiItems,
-      validCatalogItems,
+      catalogRows,
       {
         trade: contractorTrade,
         hourlyRateCents,
