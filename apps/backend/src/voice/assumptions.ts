@@ -60,6 +60,9 @@ export function joinAssumptionsToClientSentence(value: unknown): string | null {
     : joined;
 }
 
+const SPOKEN_PREFIX_EXCLUSION_RE =
+  /\bnot included(?:\s*:\s*|\s+(?:is\s+|are\s+)?)([a-z0-9]+(?:\s+[a-z0-9]+){0,6})/gi;
+
 const SPOKEN_EXCLUSION_RE = /\b([a-z0-9]+(?:\s+[a-z0-9]+){0,6})\s+not included\b/gi;
 
 const HEBREW_EXCLUSION_RE =
@@ -152,7 +155,31 @@ function transcriptHasExclusionCue(transcript: string): boolean {
 export function spokenExclusionPhrases(transcript: string): string[] {
   const phrases: string[] = [];
   const seen = new Set<string>();
-  for (const match of transcript.toLowerCase().matchAll(SPOKEN_EXCLUSION_RE)) {
+  const lower = transcript.toLowerCase();
+  // Prefix form: "not included: permit fees" or "not included permit fees".
+  // Track the exact "not included" start indices consumed by prefix matches so
+  // suffix matching never grabs the preceding line (e.g. "half an hour labor").
+  const prefixCueIndices = new Set<number>();
+  for (const match of lower.matchAll(SPOKEN_PREFIX_EXCLUSION_RE)) {
+    const start = match.index ?? -1;
+    let words = (match[1] ?? "").split(/\s+/).filter(Boolean);
+    while (words.length > 1 && EXCLUSION_STOP.has(words[0] ?? "")) {
+      words = words.slice(1);
+    }
+    if (words.length === 0) continue;
+    if (start >= 0) prefixCueIndices.add(start);
+    const phrase = `${words.join(" ")} not included`;
+    if (!isClientFacingSentence(phrase) || seen.has(phrase)) {
+      continue;
+    }
+    seen.add(phrase);
+    phrases.push(phrase);
+  }
+  for (const match of lower.matchAll(SPOKEN_EXCLUSION_RE)) {
+    const cueIndex = (match.index ?? 0) + match[0].length - "not included".length;
+    if (prefixCueIndices.has(cueIndex)) {
+      continue;
+    }
     let words = (match[1] ?? "").split(/\s+/).filter(Boolean);
     while (words.length > 1 && EXCLUSION_STOP.has(words[0] ?? "")) {
       words = words.slice(1);

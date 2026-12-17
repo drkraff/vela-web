@@ -107,6 +107,20 @@ describe("splitVoiceCustomerCopy", () => {
     );
     assert.equal(spoken.exclusions, "לא כולל היתר");
   });
+
+  it("handles prefix 'not included: permit fees' without grabbing the preceding labor line", () => {
+    const withColon = splitVoiceCustomerCopy(
+      { clientSentence: null, assumptions: ["permit fees not included"] },
+      "Plus half an hour of labor. Not included: permit fees.",
+    );
+    assert.equal(withColon.exclusions, "permit fees not included");
+
+    const unpunctuated = splitVoiceCustomerCopy(
+      { clientSentence: null, assumptions: ["permit fees not included"] },
+      "plus half an hour labor not included permit fees",
+    );
+    assert.equal(unpunctuated.exclusions, "permit fees not included");
+  });
 });
 
 function expectLength(value: string | null, expected: number): void {
