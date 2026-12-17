@@ -78,7 +78,8 @@ export function resolvePublicBaseUrl(
   if (envValue === undefined || envValue.trim() === "") {
     return LOCAL_PUBLIC_BASE_URL;
   }
-  return envValue.trim().replace(/\/+$/, "");
+  const trimmed = envValue.trim().replace(/\/+$/, "");
+  return /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
 }
 
 /**

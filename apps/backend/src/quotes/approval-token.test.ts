@@ -78,6 +78,10 @@ describe("resolvePublicBaseUrl", () => {
       resolvePublicBaseUrl(" https://quotes.example/ ", "production"),
       "https://quotes.example",
     );
+    assert.equal(
+      resolvePublicBaseUrl("vela-web.up.railway.app/", "production"),
+      "https://vela-web.up.railway.app",
+    );
     const token = generateApprovalToken();
     assert.equal(
       buildApprovalUrl("https://quotes.example/", token),

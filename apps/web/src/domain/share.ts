@@ -463,30 +463,32 @@ export async function buildCustomerQuotePdf(
     y += cardH + 10;
   }
 
-  // ── Online Approval CTA Button ────────────────────────────────────────────
+  // ── Subtle Online Approval Link Card (Option A — clean document style) ────
   if (approvalUrl) {
-    const urlLines = doc.splitTextToSize(approvalUrl, contentWidth - 16) as string[];
-    const ctaBlockH = 38 + 14 + urlLines.length * 10;
-    ensureSpace(ctaBlockH + 6);
+    const normalizedUrl = /^https?:\/\//i.test(approvalUrl.trim())
+      ? approvalUrl.trim()
+      : `https://${approvalUrl.trim()}`;
+    doc.setFont("helvetica", "normal");
+    doc.setFontSize(9);
+    const urlLines = doc.splitTextToSize(normalizedUrl, contentWidth - 32) as string[];
+    const linkCardH = 34 + urlLines.length * 12 + 8;
+    ensureSpace(linkCardH + 8);
 
-    y += 2;
-    doc.setFillColor(255, 107, 44); // #FF6B2C vela-accent
-    doc.roundedRect(margin, y, contentWidth, 36, 11, 11, "F");
+    doc.setFillColor(24, 24, 24);
+    doc.setDrawColor(46, 46, 46);
+    doc.setLineWidth(0.8);
+    doc.roundedRect(margin, y, contentWidth, linkCardH, 11, 11, "FD");
 
     doc.setFont("helvetica", "bold");
-    doc.setFontSize(11.5);
-    doc.setTextColor(15, 15, 15);
-    doc.text("Review & Accept Quote Online", margin + contentWidth / 2, y + 22, {
-      align: "center",
-    });
-    doc.link(margin, y, contentWidth, 36, { url: approvalUrl });
-
-    y += 49;
-    doc.setFont("helvetica", "normal");
     doc.setFontSize(8);
-    doc.setTextColor(122, 122, 122);
-    doc.text(urlLines, margin + contentWidth / 2, y, { align: "center" });
-    doc.link(margin, y - 9, contentWidth, urlLines.length * 10 + 6, { url: approvalUrl });
+    doc.setTextColor(168, 168, 168);
+    doc.text("APPROVE THIS ESTIMATE ONLINE", margin + 15, y + 16);
+
+    doc.setFont("helvetica", "normal");
+    doc.setFontSize(9);
+    doc.setTextColor(255, 125, 69); // #FF7D45 clickable link tint
+    doc.text(urlLines, margin + 15, y + 31);
+    doc.link(margin, y, contentWidth, linkCardH, { url: normalizedUrl });
   }
 
   // ── Subtle Footer on every page ───────────────────────────────────────────
@@ -498,10 +500,12 @@ export async function buildCustomerQuotePdf(
     doc.line(margin, pageHeight - 36, pageWidth - margin, pageHeight - 36);
 
     doc.setFont("helvetica", "normal");
-    doc.setFontSize(8.5);
+    doc.setFontSize(8);
     doc.setTextColor(122, 122, 122);
     const footerText =
-      totalPages > 1 ? `Prepared with Vela · Page ${p} of ${totalPages}` : "Prepared with Vela";
+      totalPages > 1
+        ? `Estimate valid 72 hours · Prepared with Vela · Page ${p} of ${totalPages}`
+        : "Estimate valid 72 hours · Prepared with Vela";
     doc.text(footerText, pageWidth / 2, pageHeight - 21, { align: "center" });
   }
 
