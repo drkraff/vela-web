@@ -432,10 +432,10 @@ export function DraftQuoteScreen() {
       <main className="flex-1 space-y-5 px-4 pt-2">
         {sections.map((section, sIdx) => (
           <section key={section.room?.id ?? `ungrouped-${sIdx}`}>
-            {section.room && (
+            {(section.room || (currentQuote.rooms.length > 0 && section.lines.length > 0)) && (
               <div className="mb-2.5 flex items-center justify-between px-1">
                 <span className="text-[12px] font-semibold uppercase tracking-wider text-vela-muted">
-                  {section.room.name}
+                  {section.room ? section.room.name : "Other items"}
                 </span>
                 <span className="text-[13px] font-medium text-vela-muted tabular-nums">
                   {formatMoneyCents(section.subtotal, currency)}

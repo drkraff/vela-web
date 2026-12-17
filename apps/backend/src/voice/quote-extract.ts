@@ -117,7 +117,7 @@ export function quoteExtractSystemPrompt(
 ): string {
   return `You extract quote line items from a trade contractor's spoken job description. Catalog (map to these IDs only when the spoken work clearly matches): ${JSON.stringify(catalogItems.map((item) => ({ id: item.id, name: item.name, unit: item.unit })))}.
 Rules:
-- Return every distinct work item mentioned, even if it is not in the catalog.
+- Return every distinct work item mentioned, even if it is not in the catalog. Do NOT turn an introductory job-overview phrase (like "Panel and outlet work for a residential remodel" or "Kitchen and bath rough-in") into a separate catalog line item when specific work items follow — put that summary in clientSentence instead.
 - When it matches a catalog item, set catalogItemId to that exact UUID.
 - When it does not match, omit catalogItemId. Still return name, quantity, and unit from speech.
 - quantity is a number > 0. "14 linear feet" → quantity 14, unit foot. "half an hour" of labor → quantity 0.5, unit hour. Do not round a half hour up to 1. Do not use 0.5 unless they said half an hour or 30 minutes.
