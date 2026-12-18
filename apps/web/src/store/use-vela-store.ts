@@ -8,6 +8,7 @@ import {
   registerUnauthorizedHandler,
   setStoredTokens,
 } from "../api/client";
+import { getStarterCatalogForTrade } from "../data/starter-catalog";
 import { clearAllLocalData, velaDb } from "../db/vela-db";
 import { buildDuplicateDraft, isFrozenStatus, quoteTotalCents } from "../domain/quote-logic";
 import type {
@@ -675,20 +676,72 @@ export const useVelaStore = create<VelaState>((set, get) => {
 
     seedCatalog: async (trade) => {
       if (get().demoMode) return;
-      const res = await api.seedCatalog(trade);
-      if (Array.isArray(res.items)) {
-        const mapped: CatalogItem[] = res.items.map((item) => ({
-          id: item.id,
-          serverId: item.id,
-          name: item.name,
-          unit: item.unit,
-          unitPriceCents: item.unitPriceCents,
-          category: (item as unknown as { tradeCategory?: string }).tradeCategory ?? trade,
-          isArchived: Boolean(item.isArchived),
-          updatedAt: item.updatedAt ?? new Date().toISOString(),
-        }));
-        await velaDb.catalog.bulkPut(mapped);
+
+      const seedOfflineFallback = async () => {
+        const starter = getStarterCatalogForTrade(trade);
+        if (starter.length === 0) return;
+
+        const existing = await velaDb.catalog.toArray();
+        const existingKeys = new Set(
+          existing.map(
+            (item) => `${item.name.trim().toLowerCase()}::${item.unit.trim().toLowerCase()}`,
+          ),
+        );
+
+        const now = new Date().toISOString();
+        const toAdd: CatalogItem[] = [];
+        for (const item of starter) {
+          const key = `${item.name.trim().toLowerCase()}::${item.unit.trim().toLowerCase()}`;
+          if (existingKeys.has(key)) continue;
+          existingKeys.add(key);
+          const id = crypto.randomUUID();
+          toAdd.push({
+            id,
+            serverId: null,
+            clientKey: id,
+            name: item.name,
+            unit: item.unit,
+            unitPriceCents: item.unitPriceCents,
+            category: item.category,
+            isArchived: false,
+            updatedAt: now,
+          });
+        }
+
+        if (toAdd.length === 0) return;
+        await velaDb.catalog.bulkPut(toAdd);
+        for (const item of toAdd) {
+          await enqueueSync("catalog_upsert", item.id, {});
+        }
         await reloadFromDb();
+      };
+
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        await seedOfflineFallback();
+        return;
+      }
+
+      try {
+        const res = await api.seedCatalog(trade);
+        if (Array.isArray(res.items)) {
+          const mapped: CatalogItem[] = res.items.map((item) => ({
+            id: item.id,
+            serverId: item.id,
+            name: item.name,
+            unit: item.unit,
+            unitPriceCents: item.unitPriceCents,
+            category: (item as unknown as { tradeCategory?: string }).tradeCategory ?? trade,
+            isArchived: Boolean(item.isArchived),
+            updatedAt: item.updatedAt ?? new Date().toISOString(),
+          }));
+          await velaDb.catalog.bulkPut(mapped);
+          await reloadFromDb();
+        }
+      } catch (err) {
+        if (err instanceof ApiError && err.status >= 400 && err.status < 500) {
+          throw err;
+        }
+        await seedOfflineFallback();
       }
     },
 
