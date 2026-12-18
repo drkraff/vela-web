@@ -130,6 +130,7 @@ export interface Quote {
 }
 
 export type SyncEntityType =
+  | "profile_update"
   | "quote_create"
   | "quote_update"
   | "quote_archive"

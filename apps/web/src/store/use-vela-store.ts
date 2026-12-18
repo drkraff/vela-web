@@ -495,10 +495,10 @@ export const useVelaStore = create<VelaState>((set, get) => {
   ) {
     if (get().demoMode) return;
     // Coalesce pending updates for the same entity
-    if (entityType === "quote_update") {
+    if (entityType === "quote_update" || entityType === "profile_update") {
       const existing = await velaDb.syncQueue
         .where({ entityLocalId })
-        .filter((i) => i.entityType === "quote_update" && i.status === "pending")
+        .filter((i) => i.entityType === entityType && i.status === "pending")
         .first();
       if (existing?.id != null) {
         await velaDb.syncQueue.update(existing.id, {
@@ -658,19 +658,33 @@ export const useVelaStore = create<VelaState>((set, get) => {
         ...patch,
         onboardingCompleted: true,
       };
-      if (!get().demoMode) {
-        const res = await api.saveProfile({
-          trade: patch.trade,
-          hourlyRateCents: patch.hourlyRateCents,
-          markupPercent: patch.markupPercent,
-          countryCode: patch.countryCode ?? current.countryCode ?? "US",
-          currencyCode: patch.currencyCode ?? current.currencyCode,
-          unitSystem: patch.unitSystem ?? current.unitSystem,
-          vatPercent: patch.vatPercent ?? current.vatPercent,
-        });
-        await persistProfile({ ...next, ...res.contractor, onboardingCompleted: true });
-      } else {
+      if (get().demoMode) {
         await persistProfile(next);
+        return;
+      }
+      const body = {
+        trade: patch.trade,
+        hourlyRateCents: patch.hourlyRateCents,
+        markupPercent: patch.markupPercent,
+        countryCode: patch.countryCode ?? current.countryCode ?? "US",
+        currencyCode: patch.currencyCode ?? current.currencyCode,
+        unitSystem: patch.unitSystem ?? current.unitSystem,
+        vatPercent: patch.vatPercent ?? current.vatPercent,
+      };
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        await persistProfile(next);
+        await enqueueSync("profile_update", current.id, body);
+        return;
+      }
+      try {
+        const res = await api.saveProfile(body);
+        await persistProfile({ ...next, ...res.contractor, onboardingCompleted: true });
+      } catch (err) {
+        if (err instanceof ApiError && err.status >= 400 && err.status < 500) {
+          throw err;
+        }
+        await persistProfile(next);
+        await enqueueSync("profile_update", current.id, body);
       }
     },
 
@@ -834,7 +848,28 @@ export const useVelaStore = create<VelaState>((set, get) => {
             if (!item.id) continue;
             try {
               const payload = JSON.parse(item.payloadJson) as Record<string, unknown>;
-              if (item.entityType === "quote_create") {
+              if (item.entityType === "profile_update") {
+                const res = await api.saveProfile({
+                  trade: String(payload.trade ?? ""),
+                  hourlyRateCents: Number(payload.hourlyRateCents ?? 0),
+                  markupPercent:
+                    typeof payload.markupPercent === "number" ? payload.markupPercent : null,
+                  countryCode: payload.countryCode as "US" | "IL" | undefined,
+                  currencyCode: payload.currencyCode as "USD" | "ILS" | undefined,
+                  unitSystem: payload.unitSystem as "imperial" | "metric" | undefined,
+                  vatPercent:
+                    typeof payload.vatPercent === "number" ? payload.vatPercent : undefined,
+                });
+                const current = get().contractor;
+                if (current) {
+                  await persistProfile({
+                    ...current,
+                    ...res.contractor,
+                    onboardingCompleted: true,
+                  });
+                }
+                await velaDb.syncQueue.delete(item.id);
+              } else if (item.entityType === "quote_create") {
                 const quote = await velaDb.quotes.get(item.entityLocalId);
                 if (!quote) {
                   await velaDb.syncQueue.delete(item.id);
