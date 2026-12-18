@@ -10,7 +10,11 @@ import { parseCatalogUnit } from "../catalog/units.js";
 import { POSTGRES_INTEGER_MAX } from "../quotes/integer-money.js";
 import type { AILineItem } from "../types/voice.js";
 import { applyHebrewSpokenExtract, type VoiceCatalogHint } from "./hebrew-spoken.js";
-import { SYNTHESIZED_LABOR_NAME, parseSpokenHours } from "../workers/voice-price-attach.js";
+import {
+  SYNTHESIZED_LABOR_NAME,
+  isUnpricedStandaloneLaborLine,
+  parseSpokenHours,
+} from "../workers/voice-price-attach.js";
 
 const CURRENCY =
   "(?:shekels?|shekel|nis|dollars?|bucks|₪|\\$)";
@@ -578,16 +582,32 @@ function upsertLabourLine(
 
 function applyTranscriptHours(items: AILineItem[], hours: number): void {
   const labor = items.filter(isHourLine);
-  if (labor.length !== 1) {
+  let target: AILineItem | undefined;
+  if (labor.length === 1) {
+    target = labor[0];
+  } else if (labor.length === 0) {
+    const named = items.filter((item) =>
+      isUnpricedStandaloneLaborLine({
+        name: item.name ?? "",
+        catalogItemId: item.catalogItemId ?? null,
+        spokenUnitPriceCents: item.spokenUnitPriceCents ?? null,
+        spokenMaterialCostCents: item.spokenMaterialCostCents ?? null,
+      }),
+    );
+    if (named.length === 1) {
+      target = named[0];
+      target!.unit = "hour";
+    }
+  }
+  if (!target) {
     return;
   }
-  const line = labor[0]!;
-  if (line.quantity !== hours) {
-    line.quantity = hours;
+  if (target.quantity !== hours) {
+    target.quantity = hours;
   }
-  line.quantitySpoken = true;
+  target.quantitySpoken = true;
   if (!Number.isInteger(hours)) {
-    line.confidence = Math.max(line.confidence ?? 0, 0.9);
+    target.confidence = Math.max(target.confidence ?? 0, 0.9);
   }
 }
 

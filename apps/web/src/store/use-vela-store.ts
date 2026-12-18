@@ -711,15 +711,16 @@ export const useVelaStore = create<VelaState>((set, get) => {
           const sid = String(raw.id);
           const local = byServerId.get(sid);
           const mapped = mapServerQuoteToLocal(raw, local);
-          // SYNC-05: If local draft had unsynced dirty edits and server revision moved, surface review banner
-          if (
-            local?.localDirty &&
-            local.serverRevision &&
-            mapped.serverRevision &&
-            local.serverRevision !== mapped.serverRevision &&
-            !isFrozenStatus(mapped.status)
-          ) {
-            mapped.needsReviewConflict = true;
+          if (local?.localDirty && !isFrozenStatus(mapped.status)) {
+            if (
+              local.serverRevision &&
+              mapped.serverRevision &&
+              local.serverRevision !== mapped.serverRevision
+            ) {
+              mapped.needsReviewConflict = true;
+              await velaDb.quotes.put(mapped);
+            }
+            continue;
           }
           await velaDb.quotes.put(mapped);
         }
@@ -749,6 +750,7 @@ export const useVelaStore = create<VelaState>((set, get) => {
       if (get().demoMode || !navigator.onLine) return;
       if (syncSingleFlight) return syncSingleFlight;
 
+      let resyncNeeded = false;
       syncSingleFlight = (async () => {
         set({ syncing: true });
         try {
@@ -804,10 +806,20 @@ export const useVelaStore = create<VelaState>((set, get) => {
                   quote = { ...quote, serverId: String(created.quote.id) };
                   await velaDb.quotes.put(quote);
                 }
-                const updated = await api.updateQuote(quote.serverId!, toPutBody(quote));
-                const mapped = mapServerQuoteToLocal(updated.quote, quote);
-                await velaDb.quotes.put(mapped);
-                await velaDb.syncQueue.delete(item.id);
+                const quoteSnapshot = quote;
+                const updated = await api.updateQuote(quoteSnapshot.serverId!, toPutBody(quoteSnapshot));
+                const latest = await velaDb.quotes.get(item.entityLocalId);
+                if (latest && latest.updatedAt !== quoteSnapshot.updatedAt) {
+                  await velaDb.quotes.update(item.entityLocalId, {
+                    serverId: String(updated.quote.id),
+                    serverRevision: String(updated.quote.updatedAt ?? latest.serverRevision ?? ""),
+                  });
+                  resyncNeeded = true;
+                } else {
+                  const mapped = mapServerQuoteToLocal(updated.quote, latest ?? quoteSnapshot);
+                  await velaDb.quotes.put(mapped);
+                  await velaDb.syncQueue.delete(item.id);
+                }
               } else if (item.entityType === "quote_archive") {
                 const quote = await velaDb.quotes.get(item.entityLocalId);
                 if (quote?.serverId) {
@@ -911,6 +923,9 @@ export const useVelaStore = create<VelaState>((set, get) => {
         } finally {
           set({ syncing: false });
           syncSingleFlight = null;
+          if (resyncNeeded && navigator.onLine) {
+            void get().processSyncQueue();
+          }
         }
       })();
 
@@ -1038,6 +1053,10 @@ export const useVelaStore = create<VelaState>((set, get) => {
     },
 
     mintApprovalLinkAndSend: async (localId, opts) => {
+      if (syncSingleFlight) {
+        await syncSingleFlight;
+      }
+
       let quote = await velaDb.quotes.get(localId);
       if (!quote) return { approvalUrl: null };
 
@@ -1074,7 +1093,8 @@ export const useVelaStore = create<VelaState>((set, get) => {
 
       if (!isFrozenStatus(quote.status)) {
         const updated = await api.updateQuote(quote.serverId!, toPutBody(quote));
-        quote = mapServerQuoteToLocal(updated.quote, quote);
+        const latest = await velaDb.quotes.get(localId);
+        quote = mapServerQuoteToLocal(updated.quote, latest ?? quote);
         await velaDb.quotes.put(quote);
       }
 

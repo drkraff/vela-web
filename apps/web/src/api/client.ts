@@ -130,57 +130,63 @@ export function mapServerQuoteToLocal(
   existingLocal?: Quote,
 ): Quote {
   const serverId = String(raw.id);
-  const rawLines = Array.isArray(raw.lineItems) ? raw.lineItems : [];
-  const lineItems: QuoteLineItem[] = rawLines.map((l: Record<string, unknown>) => {
-    const cid =
-      (typeof l.clientId === "string" && l.clientId) ||
-      (typeof l.id === "string" && l.id) ||
-      crypto.randomUUID();
-    return {
-      id: typeof l.id === "string" ? l.id : cid,
-      clientId: cid,
-      name: String(l.name ?? ""),
-      quantity: Number(l.quantity ?? 1),
-      unitPriceCents:
-        typeof l.unitPriceCents === "number" && l.unitPriceCents > 0 ? l.unitPriceCents : null,
-      unit: typeof l.unit === "string" ? l.unit : null,
-      confidence: typeof l.confidence === "number" ? l.confidence : null,
-      catalogItemId: typeof l.catalogItemId === "string" ? l.catalogItemId : null,
-      privateNote: typeof l.privateNote === "string" ? l.privateNote : null,
-      priceSource: (typeof l.priceSource === "string" ? l.priceSource : null) as QuoteLineItem["priceSource"],
-      quantitySource: (typeof l.quantitySource === "string"
-        ? l.quantitySource
-        : null) as QuoteLineItem["quantitySource"],
-      optionGroupId: typeof l.optionGroupId === "string" ? l.optionGroupId : null,
-      optionRole: (typeof l.optionRole === "string" ? l.optionRole : null) as QuoteLineItem["optionRole"],
-      roomId: typeof l.roomId === "string" ? l.roomId : null,
-    };
-  });
+  const rawLines = Array.isArray(raw.lineItems) ? raw.lineItems : null;
+  const lineItems: QuoteLineItem[] = rawLines
+    ? rawLines.map((l: Record<string, unknown>) => {
+        const cid =
+          (typeof l.clientId === "string" && l.clientId) ||
+          (typeof l.id === "string" && l.id) ||
+          crypto.randomUUID();
+        return {
+          id: typeof l.id === "string" ? l.id : cid,
+          clientId: cid,
+          name: String(l.name ?? ""),
+          quantity: Number(l.quantity ?? 1),
+          unitPriceCents:
+            typeof l.unitPriceCents === "number" && l.unitPriceCents > 0 ? l.unitPriceCents : null,
+          unit: typeof l.unit === "string" ? l.unit : null,
+          confidence: typeof l.confidence === "number" ? l.confidence : null,
+          catalogItemId: typeof l.catalogItemId === "string" ? l.catalogItemId : null,
+          privateNote: typeof l.privateNote === "string" ? l.privateNote : null,
+          priceSource: (typeof l.priceSource === "string" ? l.priceSource : null) as QuoteLineItem["priceSource"],
+          quantitySource: (typeof l.quantitySource === "string"
+            ? l.quantitySource
+            : null) as QuoteLineItem["quantitySource"],
+          optionGroupId: typeof l.optionGroupId === "string" ? l.optionGroupId : null,
+          optionRole: (typeof l.optionRole === "string" ? l.optionRole : null) as QuoteLineItem["optionRole"],
+          roomId: typeof l.roomId === "string" ? l.roomId : null,
+        };
+      })
+    : (existingLocal?.lineItems ?? []);
 
-  const rawPhotos = Array.isArray(raw.photos) ? raw.photos : [];
+  const rawPhotos = Array.isArray(raw.photos) ? raw.photos : null;
   const existingPhotoMap = new Map(
     (existingLocal?.photos ?? []).map((p) => [p.clientId, p]),
   );
-  const photos: QuotePhoto[] = rawPhotos.map((p: Record<string, unknown>) => {
-    const clientId = String(p.clientId ?? p.id);
-    const localMatch = existingPhotoMap.get(clientId);
-    return {
-      id: String(p.id),
-      clientId,
-      mime: String(p.mime ?? "image/jpeg"),
-      roomId: typeof p.roomId === "string" ? p.roomId : null,
-      lineClientId: typeof p.lineClientId === "string" ? p.lineClientId : null,
-      uploaded: true,
-      localDataUrl: localMatch?.localDataUrl ?? null,
-    };
-  });
+  const photos: QuotePhoto[] = rawPhotos
+    ? rawPhotos.map((p: Record<string, unknown>) => {
+        const clientId = String(p.clientId ?? p.id);
+        const localMatch = existingPhotoMap.get(clientId);
+        return {
+          id: String(p.id),
+          clientId,
+          mime: String(p.mime ?? "image/jpeg"),
+          roomId: typeof p.roomId === "string" ? p.roomId : null,
+          lineClientId: typeof p.lineClientId === "string" ? p.lineClientId : null,
+          uploaded: true,
+          localDataUrl: localMatch?.localDataUrl ?? null,
+        };
+      })
+    : (existingLocal?.photos ?? []);
 
-  const rawRooms = Array.isArray(raw.rooms) ? raw.rooms : [];
-  const rooms = rawRooms.map((r: Record<string, unknown>) => ({
-    id: String(r.id),
-    name: String(r.name ?? ""),
-    privateNote: typeof r.privateNote === "string" ? r.privateNote : null,
-  }));
+  const rawRooms = Array.isArray(raw.rooms) ? raw.rooms : null;
+  const rooms = rawRooms
+    ? rawRooms.map((r: Record<string, unknown>) => ({
+        id: String(r.id),
+        name: String(r.name ?? ""),
+        privateNote: typeof r.privateNote === "string" ? r.privateNote : null,
+      }))
+    : (existingLocal?.rooms ?? []);
 
   return {
     localId: existingLocal?.localId ?? serverId,
@@ -286,7 +292,15 @@ export const api = {
   },
 
   async getQuote(serverId: string) {
-    return apiFetch<{ quote: Record<string, unknown> }>(`/quotes/${serverId}`);
+    const res = await apiFetch<{
+      quote: Record<string, unknown>;
+      lineItems?: Array<Record<string, unknown>>;
+    }>(`/quotes/${serverId}`);
+    const mergedQuote =
+      Array.isArray(res.lineItems) && !Array.isArray(res.quote.lineItems)
+        ? { ...res.quote, lineItems: res.lineItems }
+        : res.quote;
+    return { ...res, quote: mergedQuote };
   },
 
   async createQuote(body: Record<string, unknown>) {

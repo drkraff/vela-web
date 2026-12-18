@@ -592,4 +592,51 @@ describe("Hebrew spoken lines", () => {
     assert.equal(byName.get("Labor")?.unitPriceCents, 2000);
     assert.equal(byName.get("Labor")?.priceSource, "computed");
   });
+
+  it("does not emit two Labor lines when LLM returns non-hour unpriced Labor alongside spokenHours", () => {
+    const transcript =
+      "Quick garage electrical job, replace one weatherproof cover, 2 hours labor";
+    const extracted: AILineItem[] = [
+      { name: "Weatherproof cover", quantity: 1, unit: "each", confidence: 0.9 },
+      { name: "Labor", quantity: 1, unit: "job", confidence: 0.85 },
+    ];
+    const supplemented = supplementSpokenExtract(transcript, extracted, 2);
+    const { lineItems } = validateAndBuildLineItems(supplemented.items, [], {
+      hourlyRateCents: SAVED_HOURLY_CENTS,
+      spokenHours: supplemented.spokenHours,
+      transcript,
+    });
+
+    const laborLines = lineItems.filter((l) => /labor/i.test(l.name));
+    assert.equal(laborLines.length, 1);
+    assert.equal(laborLines[0]?.unit, "hour");
+    assert.equal(laborLines[0]?.quantity, 2);
+    assert.equal(laborLines[0]?.unitPriceCents, SAVED_HOURLY_CENTS);
+    assert.equal(laborLines[0]?.priceSource, "computed");
+
+    const cover = lineItems.find((l) => l.name === "Weatherproof cover");
+    assert.ok(cover);
+    assert.equal(cover?.unitPriceCents, null);
+    assert.equal(cover?.priceSource, "unknown");
+  });
+
+  it("drops duplicate unpriced Labor job line when an hour Labor line is also emitted", () => {
+    const transcript = "Replace one weatherproof cover, 2 hours labor";
+    const extracted: AILineItem[] = [
+      { name: "Weatherproof cover", quantity: 1, unit: "each", confidence: 0.9 },
+      { name: "Labor", quantity: 2, unit: "hour", confidence: 0.9 },
+      { name: "Labor", quantity: 1, unit: "job", confidence: 0.8 },
+    ];
+    const supplemented = supplementSpokenExtract(transcript, extracted, 2);
+    const { lineItems } = validateAndBuildLineItems(supplemented.items, [], {
+      hourlyRateCents: SAVED_HOURLY_CENTS,
+      spokenHours: supplemented.spokenHours,
+      transcript,
+    });
+
+    const laborLines = lineItems.filter((l) => /labor/i.test(l.name));
+    assert.equal(laborLines.length, 1);
+    assert.equal(laborLines[0]?.unitPriceCents, SAVED_HOURLY_CENTS);
+    assert.equal(laborLines[0]?.priceSource, "computed");
+  });
 });

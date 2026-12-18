@@ -554,6 +554,51 @@ describe("ensureLaborLineFromSpokenHours / parseSpokenHours", () => {
     const existing = [line({ name: "Labor", quantity: 2, unit: "hour" })];
     assert.equal(ensureLaborLineFromSpokenHours(existing, 2).length, 1);
   });
+
+  it("promotes an unpriced non-hour labor line instead of adding a duplicate Labor line", () => {
+    const existing = [
+      line({ name: "Weatherproof cover", quantity: 1, unit: "each", spokenUnitPriceCents: null }),
+      line({ name: "Labor", quantity: 1, unit: "job", spokenUnitPriceCents: null }),
+    ];
+    const result = ensureLaborLineFromSpokenHours(existing, 2);
+    assert.equal(result.length, 2);
+    assert.equal(result[0]?.name, "Weatherproof cover");
+    assert.equal(result[1]?.name, "Labor");
+    assert.equal(result[1]?.unit, "hour");
+    assert.equal(result[1]?.quantity, 2);
+    assert.equal(result[1]?.quantitySource, "heard");
+    assert.equal(isLaborVoiceLine(result[1]!), true);
+  });
+
+  it("promotes an unpriced standalone labor label like Electrical labor", () => {
+    const existing = [
+      line({ name: "Electrical labor", quantity: 1, unit: "each", spokenUnitPriceCents: null }),
+    ];
+    const result = ensureLaborLineFromSpokenHours(existing, 1.5);
+    assert.equal(result.length, 1);
+    assert.equal(result[0]?.name, "Electrical labor");
+    assert.equal(result[0]?.unit, "hour");
+    assert.equal(result[0]?.quantity, 1.5);
+  });
+
+  it("drops a redundant unpriced exact Labor non-hour line when an hour line exists", () => {
+    const existing = [
+      line({ name: "Labor", quantity: 2, unit: "hour", spokenUnitPriceCents: null }),
+      line({ name: "Labor", quantity: 1, unit: "job", spokenUnitPriceCents: null }),
+    ];
+    assert.equal(ensureLaborLineFromSpokenHours(existing, 2).length, 1);
+    assert.equal(ensureLaborLineFromSpokenHours(existing, null).length, 1);
+  });
+
+  it("keeps a priced lump-sum Labor job line untouched", () => {
+    const existing = [
+      line({ name: "Labor", quantity: 1, unit: "job", spokenUnitPriceCents: 10000 }),
+    ];
+    const result = ensureLaborLineFromSpokenHours(existing, null);
+    assert.equal(result.length, 1);
+    assert.equal(result[0]?.unit, "job");
+    assert.equal(result[0]?.spokenUnitPriceCents, 10000);
+  });
 });
 
 const here = path.dirname(fileURLToPath(import.meta.url));

@@ -66,20 +66,72 @@ export function isLaborVoiceLine(line: { unit: string | null }): boolean {
   return canonicalVoiceUnit(line.unit) === "hour";
 }
 
+const EXACT_LABOR_NAME_RE = /^(?:labou?rs?|עבודה)$/i;
+const STANDALONE_LABOR_NAME_RE =
+  /^(?:[a-z]{2,}\s+labou?rs?|labou?rs?(?:\s+(?:charge|cost|fee|time|only|hours?|hrs?))?|עבודה)$/i;
+const NON_LABOR_ITEM_WORD_RE =
+  /\b(?:materials?|parts?|supplies|cable|wire|pipe|fixtures?|permits?|outlet|socket|switch|cover|panel|breaker|faucet|valve|toilet|disposal|heater)\b/i;
+
+export function isExactLaborName(name: string): boolean {
+  return EXACT_LABOR_NAME_RE.test(name.trim());
+}
+
+export function isUnpricedStandaloneLaborLine(line: {
+  name: string;
+  catalogItemId?: string | null;
+  spokenUnitPriceCents?: number | null;
+  spokenMaterialCostCents?: number | null;
+}): boolean {
+  if (line.catalogItemId != null) return false;
+  if (isPositiveCents(line.spokenUnitPriceCents)) return false;
+  if (isPositiveCents(line.spokenMaterialCostCents)) return false;
+  const trimmed = line.name.trim();
+  if (!trimmed) return false;
+  if (EXACT_LABOR_NAME_RE.test(trimmed)) return true;
+  if (NON_LABOR_ITEM_WORD_RE.test(trimmed)) return false;
+  return STANDALONE_LABOR_NAME_RE.test(trimmed);
+}
+
 /**
- * If the contractor spoke job hours and no hour-unit line exists, add a Labor
- * line so attach can fill hours × hourly. Does not invent a price.
+ * If the contractor spoke job hours and no hour-unit line exists, promote an
+ * unpriced non-catalog labor line or add a Labor line so attach can fill
+ * hours × hourly. Does not invent a price.
  */
 export function ensureLaborLineFromSpokenHours(
   lines: BuiltVoiceLine[],
   spokenHours: number | null,
 ): BuiltVoiceLine[] {
   const hours = parseSpokenHours(spokenHours);
+  if (lines.some(isLaborVoiceLine)) {
+    return lines.filter(
+      (line) =>
+        isLaborVoiceLine(line) ||
+        !(isUnpricedStandaloneLaborLine(line) && isExactLaborName(line.name)),
+    );
+  }
   if (hours == null) {
     return lines;
   }
-  if (lines.some(isLaborVoiceLine)) {
-    return lines;
+  const existingIndex = lines.findIndex((line) => isUnpricedStandaloneLaborLine(line));
+  if (existingIndex >= 0) {
+    const promotedConfidence = Number.isInteger(hours) ? 0.8 : 0.9;
+    return lines
+      .map((line, index) =>
+        index === existingIndex
+          ? {
+              ...line,
+              quantity: hours,
+              quantitySource: "heard" as const,
+              unit: "hour",
+              confidence: Math.max(line.confidence, promotedConfidence),
+            }
+          : line,
+      )
+      .filter(
+        (line, index) =>
+          index === existingIndex ||
+          !(isUnpricedStandaloneLaborLine(line) && isExactLaborName(line.name)),
+      );
   }
   return [
     ...lines,
