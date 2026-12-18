@@ -7,6 +7,7 @@ import {
   buildQuoteShareMessage,
   buildSmsHref,
   buildWhatsAppHref,
+  isIOSDevice,
   shareOrDownloadPdf,
 } from "../domain/share";
 import { useVelaStore } from "../store/use-vela-store";
@@ -26,6 +27,7 @@ export function SendQuoteScreen() {
   const [phoneSaved, setPhoneSaved] = useState(Boolean(quote?.customerPhone));
   const [busy, setBusy] = useState<null | "text" | "whatsapp" | "copy" | "pdf">(null);
   const [askMarkSent, setAskMarkSent] = useState(false);
+  const [readyWhatsAppHref, setReadyWhatsAppHref] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   if (!quote) {
@@ -46,6 +48,7 @@ export function SendQuoteScreen() {
   function persistPhone(val: string) {
     setPhone(val);
     setPhoneSaved(false);
+    setReadyWhatsAppHref(null);
     const trimmed = val.trim() || null;
     if (trimmed !== currentQuote.customerPhone) {
       void saveQuoteDraft({ ...currentQuote, customerPhone: trimmed });
@@ -80,9 +83,25 @@ export function SendQuoteScreen() {
     }
   }
 
+  const readySyncedWhatsAppHref =
+    currentQuote.approvalUrl && !currentQuote.localDirty
+      ? buildWhatsAppHref(
+          phone,
+          buildQuoteShareMessage(
+            { ...currentQuote, customerPhone: phone.trim() || null },
+            contractor,
+            currentQuote.approvalUrl,
+          ),
+          contractor?.countryCode ?? null,
+        )
+      : null;
+
   async function handleWhatsAppQuote() {
     setError(null);
     setBusy("whatsapp");
+    // Open synchronously only on non-iOS browsers so async network calls don't
+    // trip popup blockers; on iOS standalone PWAs, fall back to a real <a> tap.
+    const popup = !isIOSDevice() ? window.open("", "_blank") : null;
     try {
       const url = await ensureApprovalUrl();
       const body = buildQuoteShareMessage(
@@ -91,9 +110,19 @@ export function SendQuoteScreen() {
         url,
       );
       const href = buildWhatsAppHref(phone, body, contractor?.countryCode ?? null);
-      window.open(href, "_blank", "noopener,noreferrer");
-      setAskMarkSent(true);
+      if (popup && !popup.closed) {
+        popup.opener = null;
+        popup.location.href = href;
+        setReadyWhatsAppHref(null);
+        setAskMarkSent(true);
+      } else {
+        setReadyWhatsAppHref(href);
+        setAskMarkSent(false);
+      }
     } catch (err) {
+      if (popup && !popup.closed) {
+        popup.close();
+      }
       setError(err instanceof Error ? err.message : "Could not prepare WhatsApp message.");
     } finally {
       setBusy(null);
@@ -221,6 +250,29 @@ export function SendQuoteScreen() {
           </div>
         )}
 
+        {/* Direct tap-to-open link for iOS PWAs (avoids async popup blocking) */}
+        {readyWhatsAppHref && (
+          <div className="mt-5 rounded-card border border-vela-success/40 bg-vela-successSoft p-4">
+            <p className="text-sm font-semibold text-white">WhatsApp message ready</p>
+            <p className="mt-1 text-xs text-vela-muted">
+              Tap below to open WhatsApp with your quote message and approval link pre-filled.
+            </p>
+            <a
+              href={readyWhatsAppHref}
+              target="_blank"
+              rel="noopener noreferrer"
+              onClick={() => {
+                setReadyWhatsAppHref(null);
+                setAskMarkSent(true);
+              }}
+              className="mt-3 flex min-h-[48px] w-full items-center justify-center gap-2 rounded-xl bg-vela-success text-sm font-semibold text-black active:opacity-90"
+            >
+              <MessageCircle className="h-4 w-4" />
+              Open WhatsApp
+            </a>
+          </div>
+        )}
+
         {/* Mark quote sent confirmation card */}
         {askMarkSent && (
           <div className="mt-5 rounded-card border border-vela-accent/40 bg-vela-accentSoft p-4">
@@ -265,19 +317,35 @@ export function SendQuoteScreen() {
               : "Text quote"}
         </button>
 
-        <button
-          type="button"
-          disabled={busy !== null}
-          onClick={() => void handleWhatsAppQuote()}
-          className="flex min-h-[50px] w-full items-center justify-center gap-2 rounded-2xl border border-vela-success/35 bg-vela-successSoft text-[15px] font-semibold text-vela-success active:opacity-90 disabled:opacity-50"
-        >
-          <MessageCircle className="h-5 w-5" />
-          {busy === "whatsapp"
-            ? "Opening WhatsApp…"
-            : firstName
-              ? `Send via WhatsApp to ${firstName}`
-              : "Send via WhatsApp"}
-        </button>
+        {readySyncedWhatsAppHref ? (
+          <a
+            href={readySyncedWhatsAppHref}
+            target="_blank"
+            rel="noopener noreferrer"
+            onClick={() => {
+              setReadyWhatsAppHref(null);
+              setAskMarkSent(true);
+            }}
+            className="flex min-h-[50px] w-full items-center justify-center gap-2 rounded-2xl border border-vela-success/35 bg-vela-successSoft text-[15px] font-semibold text-vela-success active:opacity-90"
+          >
+            <MessageCircle className="h-5 w-5" />
+            {firstName ? `Send via WhatsApp to ${firstName}` : "Send via WhatsApp"}
+          </a>
+        ) : (
+          <button
+            type="button"
+            disabled={busy !== null}
+            onClick={() => void handleWhatsAppQuote()}
+            className="flex min-h-[50px] w-full items-center justify-center gap-2 rounded-2xl border border-vela-success/35 bg-vela-successSoft text-[15px] font-semibold text-vela-success active:opacity-90 disabled:opacity-50"
+          >
+            <MessageCircle className="h-5 w-5" />
+            {busy === "whatsapp"
+              ? "Preparing WhatsApp…"
+              : firstName
+                ? `Send via WhatsApp to ${firstName}`
+                : "Send via WhatsApp"}
+          </button>
+        )}
 
         <div className="grid grid-cols-2 gap-3">
           <button

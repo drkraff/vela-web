@@ -397,6 +397,7 @@ interface VelaState {
   createManualQuote: () => Promise<Quote>;
   saveQuoteDraft: (quote: Quote, learnPrices?: QuoteLineItem[]) => Promise<void>;
   archiveQuote: (localId: string, archived: boolean) => Promise<void>;
+  deleteArchivedQuote: (localId: string) => Promise<void>;
   hardDeleteEmptyDraft: (localId: string) => Promise<void>;
   duplicateQuote: (localId: string) => Promise<Quote | null>;
   snoozeFollowUp: (localId: string) => Promise<void>;
@@ -705,10 +706,25 @@ export const useVelaStore = create<VelaState>((set, get) => {
         const byServerId = new Map(
           existingQuotes.filter((q) => q.serverId).map((q) => [q.serverId!, q]),
         );
+        const pendingDeleteServerIds = new Set(
+          (await velaDb.syncQueue.where("entityType").equals("quote_delete").toArray())
+            .map((item) => {
+              try {
+                const parsed = JSON.parse(item.payloadJson) as { serverId?: unknown };
+                return typeof parsed.serverId === "string" ? parsed.serverId : null;
+              } catch {
+                return null;
+              }
+            })
+            .filter((id): id is string => id !== null),
+        );
 
         const allServerQuotes = [...activeRes.quotes, ...archivedRes.quotes];
         for (const raw of allServerQuotes) {
           const sid = String(raw.id);
+          if (pendingDeleteServerIds.has(sid)) {
+            continue;
+          }
           const local = byServerId.get(sid);
           const mapped = mapServerQuoteToLocal(raw, local);
           if (local?.localDirty && !isFrozenStatus(mapped.status)) {
@@ -824,6 +840,18 @@ export const useVelaStore = create<VelaState>((set, get) => {
                 const quote = await velaDb.quotes.get(item.entityLocalId);
                 if (quote?.serverId) {
                   await api.archiveQuote(quote.serverId, Boolean(payload.archived));
+                }
+                await velaDb.syncQueue.delete(item.id);
+              } else if (item.entityType === "quote_delete") {
+                const serverId = typeof payload.serverId === "string" ? payload.serverId : null;
+                if (serverId) {
+                  try {
+                    await api.deleteQuote(serverId);
+                  } catch (delErr) {
+                    if (!(delErr instanceof ApiError && delErr.status === 404)) {
+                      throw delErr;
+                    }
+                  }
                 }
                 await velaDb.syncQueue.delete(item.id);
               } else if (item.entityType === "voice_upload") {
@@ -1016,6 +1044,19 @@ export const useVelaStore = create<VelaState>((set, get) => {
       await reloadFromDb();
       await enqueueSync("quote_archive", localId, { archived });
       void get().processSyncQueue();
+    },
+
+    deleteArchivedQuote: async (localId) => {
+      const q = await velaDb.quotes.get(localId);
+      if (!q || !q.isArchived) return;
+      await velaDb.quotes.delete(localId);
+      await velaDb.recordings.delete(localId);
+      await velaDb.syncQueue.where({ entityLocalId: localId }).delete();
+      await reloadFromDb();
+      if (!get().demoMode && q.serverId) {
+        await enqueueSync("quote_delete", localId, { serverId: q.serverId });
+        void get().processSyncQueue();
+      }
     },
 
     hardDeleteEmptyDraft: async (localId) => {

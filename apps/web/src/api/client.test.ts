@@ -211,4 +211,21 @@ describe("api.getQuote", () => {
     expect(mapped.lineItems[0]?.name).toBe("Weatherproof cover");
     expect(mapped.lineItems[0]?.unitPriceCents).toBe(2500);
   });
+
+  it("calls DELETE /quotes/:id via api.deleteQuote", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ deleted: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const res = await api.deleteQuote("q-server-1");
+    expect(res).toEqual({ deleted: true });
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/quotes/q-server-1",
+      expect.objectContaining({ method: "DELETE" }),
+    );
+  });
 });

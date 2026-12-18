@@ -2,6 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
   applyQuoteArchivePatch,
+  applyQuoteDelete,
   planQuoteArchivePatch,
   quoteArchiveUpdateSql,
 } from "./archive.js";
@@ -133,5 +134,46 @@ describe("applyQuoteArchivePatch", () => {
       { quoteId: QUOTE_ID, contractorId: CONTRACTOR_ID, body: { isArchived: false } },
     );
     assert.deepEqual(outcome, { status: 200, json: { archived: false } });
+  });
+});
+
+describe("applyQuoteDelete", () => {
+  it("deletes a tenant-owned archived quote", async () => {
+    const calls: Array<{ sql: string; params: unknown[] | undefined }> = [];
+    const outcome = await applyQuoteDelete(
+      async (sql, params) => {
+        calls.push({ sql, params });
+        return { rows: [{ id: QUOTE_ID }] };
+      },
+      { quoteId: QUOTE_ID, contractorId: CONTRACTOR_ID },
+    );
+    assert.deepEqual(outcome, { status: 200, json: { deleted: true } });
+    assert.equal(calls.length, 1);
+    assert.match(calls[0]?.sql ?? "", /DELETE FROM quotes/);
+    assert.match(calls[0]?.sql ?? "", /is_archived = TRUE/);
+    assert.deepEqual(calls[0]?.params, [QUOTE_ID, CONTRACTOR_ID]);
+  });
+
+  it("returns 409 when the quote exists but is not archived", async () => {
+    let step = 0;
+    const outcome = await applyQuoteDelete(
+      async () => {
+        step += 1;
+        return step === 1 ? { rows: [] } : { rows: [{ is_archived: false }] };
+      },
+      { quoteId: QUOTE_ID, contractorId: CONTRACTOR_ID },
+    );
+    assert.deepEqual(outcome, {
+      status: 409,
+      json: { error: "Only archived quotes can be deleted" },
+    });
+  });
+
+  it("returns 404 when the quote does not exist for this contractor", async () => {
+    const outcome = await applyQuoteDelete(
+      async () => ({ rows: [] }),
+      { quoteId: QUOTE_ID, contractorId: OTHER_CONTRACTOR_ID },
+    );
+    assert.deepEqual(outcome, { status: 404, json: { error: "Quote not found" } });
   });
 });

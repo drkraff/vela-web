@@ -324,6 +324,12 @@ export const api = {
     });
   },
 
+  async deleteQuote(serverId: string) {
+    return apiFetch<{ deleted: boolean }>(`/quotes/${serverId}`, {
+      method: "DELETE",
+    });
+  },
+
   async sendQuote(serverId: string, body: { linkOnly?: boolean; customerPhone?: string | null }) {
     return apiFetch<{
       quoteId: string;

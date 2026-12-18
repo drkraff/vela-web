@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { BottomNav } from "../components/BottomNav";
 import { InstallBanner } from "../components/InstallBanner";
+import { SwipeableArchivedQuote } from "../components/SwipeableArchivedQuote";
 import { formatMoneyCents } from "../domain/money";
 import {
   daysSinceSent,
@@ -89,6 +90,7 @@ export function QuotesScreen() {
   const createManualQuote = useVelaStore((s) => s.createManualQuote);
   const duplicateQuote = useVelaStore((s) => s.duplicateQuote);
   const archiveQuote = useVelaStore((s) => s.archiveQuote);
+  const deleteArchivedQuote = useVelaStore((s) => s.deleteArchivedQuote);
   const hardDeleteEmptyDraft = useVelaStore((s) => s.hardDeleteEmptyDraft);
   const snoozeFollowUp = useVelaStore((s) => s.snoozeFollowUp);
   const dismissFollowUp = useVelaStore((s) => s.dismissFollowUp);
@@ -96,6 +98,8 @@ export function QuotesScreen() {
 
   const [tab, setTab] = useState<FilterTab>("active");
   const [menuQuoteId, setMenuQuoteId] = useState<string | null>(null);
+  const [openSwipeId, setOpenSwipeId] = useState<string | null>(null);
+  const [confirmDeleteQuote, setConfirmDeleteQuote] = useState<Quote | null>(null);
 
   const currency = contractor?.currencyCode ?? "USD";
   const deadLetterCount = syncQueue.filter((i) => i.status === "dead_letter").length;
@@ -169,7 +173,11 @@ export function QuotesScreen() {
       <div className="no-scrollbar flex items-center gap-2 px-5 pb-4 overflow-x-auto">
         <button
           type="button"
-          onClick={() => setTab("active")}
+          onClick={() => {
+            setTab("active");
+            setOpenSwipeId(null);
+            setMenuQuoteId(null);
+          }}
           className={`min-h-[36px] shrink-0 rounded-full px-4 text-sm font-semibold transition-colors ${
             tab === "active"
               ? "bg-white text-black"
@@ -180,7 +188,11 @@ export function QuotesScreen() {
         </button>
         <button
           type="button"
-          onClick={() => setTab("archived")}
+          onClick={() => {
+            setTab("archived");
+            setOpenSwipeId(null);
+            setMenuQuoteId(null);
+          }}
           className={`min-h-[36px] shrink-0 rounded-full px-4 text-sm font-semibold transition-colors ${
             tab === "archived"
               ? "bg-white text-black"
@@ -191,7 +203,11 @@ export function QuotesScreen() {
         </button>
         <button
           type="button"
-          onClick={() => setTab("followup")}
+          onClick={() => {
+            setTab("followup");
+            setOpenSwipeId(null);
+            setMenuQuoteId(null);
+          }}
           className={`min-h-[36px] shrink-0 rounded-full px-4 text-sm font-semibold transition-colors ${
             tab === "followup"
               ? "bg-vela-warning text-black"
@@ -211,6 +227,11 @@ export function QuotesScreen() {
 
       {/* Quotes list */}
       <main className="flex-1 space-y-2.5 px-4">
+        {tab === "archived" && visibleQuotes.length > 0 && (
+          <p className="px-1 pb-0.5 text-xs text-vela-dim">
+            Swipe left on a quote to delete permanently.
+          </p>
+        )}
         {visibleQuotes.length === 0 ? (
           <div className="mt-10 rounded-card border border-dashed border-vela-border bg-vela-surface/60 px-6 py-10 text-center">
             <p className="text-base font-semibold text-white">
@@ -235,9 +256,8 @@ export function QuotesScreen() {
               !q.serverId && q.status === "draft_local" && q.lineItems.length === 0;
             const isMenuOpen = menuQuoteId === q.localId;
 
-            return (
+            const card = (
               <div
-                key={q.localId}
                 className="rounded-card border border-vela-border bg-vela-card transition-colors active:bg-vela-elevated"
               >
                 <div className="flex items-start justify-between gap-3 p-4">
@@ -271,7 +291,10 @@ export function QuotesScreen() {
                     {tab !== "followup" && (
                       <button
                         type="button"
-                        onClick={() => setMenuQuoteId(isMenuOpen ? null : q.localId)}
+                        onClick={() => {
+                          setOpenSwipeId(null);
+                          setMenuQuoteId(isMenuOpen ? null : q.localId);
+                        }}
                         aria-label="Quote actions"
                         className="flex h-8 w-8 items-center justify-center rounded-full text-vela-muted hover:bg-vela-elevated hover:text-white"
                       >
@@ -298,16 +321,15 @@ export function QuotesScreen() {
                         <MessageSquare className="h-3.5 w-3.5" />
                         Text follow-up
                       </button>
-                      <button
-                        type="button"
+                      <a
+                        href={buildWhatsAppHref(
+                          q.customerPhone,
+                          buildFollowUpMessage(q, contractor, q.approvalUrl ?? null),
+                          contractor?.countryCode ?? null,
+                        )}
+                        target="_blank"
+                        rel="noopener noreferrer"
                         onClick={() => {
-                          const msg = buildFollowUpMessage(q, contractor, q.approvalUrl ?? null);
-                          const href = buildWhatsAppHref(
-                            q.customerPhone,
-                            msg,
-                            contractor?.countryCode ?? null,
-                          );
-                          window.open(href, "_blank", "noopener,noreferrer");
                           void snoozeFollowUp(q.localId);
                           setToast("WhatsApp opened · snoozed 3 days");
                         }}
@@ -315,7 +337,7 @@ export function QuotesScreen() {
                       >
                         <MessageCircle className="h-3.5 w-3.5" />
                         WhatsApp
-                      </button>
+                      </a>
                     </div>
                     <div className="flex items-center justify-between gap-2 pt-0.5">
                       <button
@@ -372,23 +394,55 @@ export function QuotesScreen() {
                         </>
                       )}
                     </button>
-                    {canHardDelete && (
+                    {q.isArchived ? (
                       <button
                         type="button"
                         onClick={() => {
                           setMenuQuoteId(null);
-                          void hardDeleteEmptyDraft(q.localId);
-                          setToast("Empty draft deleted");
+                          setConfirmDeleteQuote(q);
                         }}
+                        aria-label="Delete quote permanently"
                         className="flex items-center justify-center gap-1 rounded-xl bg-vela-dangerSoft px-3 py-2 text-xs font-medium text-vela-danger"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>
+                    ) : (
+                      canHardDelete && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMenuQuoteId(null);
+                            void hardDeleteEmptyDraft(q.localId);
+                            setToast("Empty draft deleted");
+                          }}
+                          className="flex items-center justify-center gap-1 rounded-xl bg-vela-dangerSoft px-3 py-2 text-xs font-medium text-vela-danger"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      )
                     )}
                   </div>
                 )}
               </div>
             );
+
+            if (tab === "archived") {
+              return (
+                <SwipeableArchivedQuote
+                  key={q.localId}
+                  isOpen={openSwipeId === q.localId}
+                  onOpenChange={(open) => {
+                    setMenuQuoteId(null);
+                    setOpenSwipeId(open ? q.localId : null);
+                  }}
+                  onRequestDelete={() => setConfirmDeleteQuote(q)}
+                >
+                  {card}
+                </SwipeableArchivedQuote>
+              );
+            }
+
+            return <div key={q.localId}>{card}</div>;
           })
         )}
       </main>
@@ -412,6 +466,51 @@ export function QuotesScreen() {
             >
               or type a quote
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* Permanent delete confirmation bottom sheet */}
+      {confirmDeleteQuote && (
+        <div
+          className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 backdrop-blur-[2px]"
+          onClick={() => setConfirmDeleteQuote(null)}
+        >
+          <div
+            className="w-full max-w-[460px] rounded-t-sheet border-t border-vela-border bg-vela-surface px-5 pt-4 pb-6 safe-bottom"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="mx-auto mb-3 h-1 w-10 rounded-full bg-vela-borderStrong" />
+            <h2 className="text-[18px] font-bold text-white">Delete archived quote?</h2>
+            <p className="mt-1.5 text-sm leading-relaxed text-vela-muted">
+              <span className="font-semibold text-white">
+                {displayQuoteTitle(confirmDeleteQuote)}
+              </span>{" "}
+              ({formatMoneyCents(confirmDeleteQuote.totalCents, currency)}) will be permanently
+              removed along with its line items. This can’t be undone.
+            </p>
+            <div className="mt-5 flex gap-2.5">
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteQuote(null)}
+                className="flex-1 min-h-[50px] rounded-2xl border border-vela-border bg-vela-card text-sm font-semibold text-white active:bg-vela-elevated"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const target = confirmDeleteQuote;
+                  setConfirmDeleteQuote(null);
+                  setOpenSwipeId(null);
+                  void deleteArchivedQuote(target.localId);
+                  setToast("Quote deleted permanently");
+                }}
+                className="flex-1 min-h-[50px] rounded-2xl bg-vela-danger text-sm font-semibold text-white active:opacity-90"
+              >
+                Delete
+              </button>
+            </div>
           </div>
         </div>
       )}

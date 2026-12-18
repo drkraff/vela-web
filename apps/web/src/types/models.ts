@@ -133,6 +133,7 @@ export type SyncEntityType =
   | "quote_create"
   | "quote_update"
   | "quote_archive"
+  | "quote_delete"
   | "voice_upload"
   | "photo_upload"
   | "catalog_upsert"

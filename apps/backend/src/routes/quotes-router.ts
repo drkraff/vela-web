@@ -9,7 +9,7 @@ import { createQuote } from "../quotes/create-quote.js";
 import { sendQuoteForApproval } from "../quotes/send-quote.js";
 import { resolveQuoteApprovalTtlMs, resolvePublicBaseUrl } from "../quotes/approval-token.js";
 import { resolveSmsSender } from "../quotes/sms-sender.js";
-import { applyQuoteArchivePatch } from "../quotes/archive.js";
+import { applyQuoteArchivePatch, applyQuoteDelete } from "../quotes/archive.js";
 import { filterUuidCatalogIds } from "../workers/voice-validation.js";
 import { attachQuotePhoto } from "../quotes/photo-upload.js";
 import {
@@ -346,6 +346,25 @@ export function createQuotesRouter(deps: QuotesRouterDeps): Router {
       res.status(outcome.status).json(outcome.json);
     } catch (err) {
       logRequestFailure(req, err, "PATCH /quotes/:id/archive error");
+      res.status(500).json({ error: "Internal server error" });
+    }
+  });
+
+  // DELETE /:id — permanently delete an archived quote (cascades line items, snapshots, attachments).
+  router.delete("/:id", authenticate, async (req: Request, res: Response): Promise<void> => {
+    try {
+      const contractorId = req.contractor!.contractorId;
+      const { id } = req.params as { id: string };
+      if (rejectUnlessUuid(res, id, "Quote not found")) {
+        return;
+      }
+      const outcome = await applyQuoteDelete(runQuery, {
+        quoteId: id,
+        contractorId,
+      });
+      res.status(outcome.status).json(outcome.json);
+    } catch (err) {
+      logRequestFailure(req, err, "DELETE /quotes/:id error");
       res.status(500).json({ error: "Internal server error" });
     }
   });

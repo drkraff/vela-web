@@ -54,3 +54,26 @@ export async function applyQuoteArchivePatch(
   }
   return { status: 200, json: { archived: plan.archived } };
 }
+
+export async function applyQuoteDelete(
+  queryFn: QuoteArchiveQueryFn,
+  args: { quoteId: string; contractorId: string },
+): Promise<{ status: 200 | 404 | 409; json: { deleted: true } | { error: string } }> {
+  const deleted = await queryFn(
+    `DELETE FROM quotes
+       WHERE id = $1 AND contractor_id = $2 AND is_archived = TRUE
+       RETURNING id`,
+    [args.quoteId, args.contractorId],
+  );
+  if (deleted.rows.length > 0) {
+    return { status: 200, json: { deleted: true } };
+  }
+  const existing = await queryFn(
+    `SELECT is_archived FROM quotes WHERE id = $1 AND contractor_id = $2`,
+    [args.quoteId, args.contractorId],
+  );
+  if (existing.rows.length === 0) {
+    return { status: 404, json: { error: "Quote not found" } };
+  }
+  return { status: 409, json: { error: "Only archived quotes can be deleted" } };
+}
