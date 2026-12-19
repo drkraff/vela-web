@@ -791,3 +791,102 @@ describe("draft approval links", () => {
     assert.equal(db.row().status, "draft_local");
   });
 });
+
+describe("approval page PDF v1 parity", () => {
+  it("rounds fractional quantity line totals, renders jobTitle, TBD disclaimer, and print CSS", async () => {
+    const token = generateApprovalToken();
+    const db = createApprovalDb({
+      tokenHash: hashApprovalToken(token),
+      expires_at: FUTURE,
+      quote_id: QUOTE_ID,
+      payload: payload({
+        customerName: "Jordan Miller",
+        jobTitle: "Kitchen remodel phase 1",
+        totalCents: 500,
+        lineItems: [
+          {
+            name: "Copper pipe",
+            quantity: 1.5,
+            unitPriceCents: 333,
+            unit: "foot",
+            roomName: null,
+          },
+          {
+            name: "Permit fee",
+            quantity: 1,
+            unitPriceCents: null,
+            unit: "each",
+            roomName: null,
+          },
+        ],
+      }),
+      contractor_display_name: "Acme Plumbing",
+      contractor_trade: "plumbing",
+      status: "sent",
+      approved_at: null,
+      declined_at: null,
+    });
+    const result = await approvalHttpResult({ token, queryFn: db.queryFn, now: NOW });
+    assert.equal(result.status, 200);
+    // Math.round(1.5 * 333) === 500 cents === $5.00
+    assert.match(result.html, /\$5\.00/);
+    assert.equal(result.html.includes("4.995"), false);
+    assert.match(result.html, /Jordan Miller/);
+    assert.match(result.html, /Kitchen remodel phase 1/);
+    assert.match(result.html, /<div class="card-amt tbd">TBD<\/div>/);
+    assert.match(result.html, /Excludes 1 TBD item/);
+    assert.match(result.html, /@media print/);
+    assert.match(result.html, /\.actions\{display:none!important\}/);
+    assert.match(result.html, /<html lang="en">/);
+  });
+
+  it("sets lang=he and dir=rtl when snapshot contains Hebrew text", async () => {
+    const token = generateApprovalToken();
+    const db = createApprovalDb({
+      tokenHash: hashApprovalToken(token),
+      expires_at: FUTURE,
+      quote_id: QUOTE_ID,
+      payload: payload({
+        customerName: "דנה כהן",
+        jobTitle: "התקנת מזגן בסלון",
+        currencyCode: "ILS",
+        countryCode: "IL",
+        vatPercent: 18,
+        totalCents: 100000,
+        lineItems: [
+          {
+            name: "מזגן עילי",
+            quantity: 1,
+            unitPriceCents: 100000,
+            unit: "each",
+            roomName: "סלון",
+          },
+        ],
+      }),
+      contractor_display_name: "אבי מיזוג",
+      contractor_trade: "hvac",
+      status: "sent",
+      approved_at: null,
+      declined_at: null,
+    });
+    const result = await approvalHttpResult({ token, queryFn: db.queryFn, now: NOW });
+    assert.equal(result.status, 200);
+    assert.match(result.html, /<html lang="he" dir="rtl">/);
+    assert.match(result.html, /₪1,180\.00/);
+    assert.match(result.html, /התקנת מזגן בסלון/);
+  });
+
+  it("stays backward-compatible with older snapshots missing optional fields", () => {
+    const parsed = parseSnapshotPayload({
+      totalCents: 12000,
+      lineItems: [{ name: "Valve", quantity: "2.00", unitPriceCents: 6000 }],
+    });
+    assert.ok(parsed);
+    assert.equal(parsed.jobTitle, null);
+    assert.equal(parsed.customerName, null);
+    assert.equal(parsed.currencyCode, "USD");
+    assert.equal(parsed.countryCode, null);
+    assert.equal(parsed.vatPercent, null);
+    assert.equal(parsed.lineItems[0]?.quantity, 2);
+  });
+});

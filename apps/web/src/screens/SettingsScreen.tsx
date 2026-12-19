@@ -4,9 +4,12 @@ import {
   AlertTriangle,
   BarChart3,
   ChevronLeft,
+  FileText,
+  ImagePlus,
   LogOut,
   MessageSquarePlus,
   RefreshCw,
+  Trash2,
 } from "lucide-react";
 import { api } from "../api/client";
 import {
@@ -16,6 +19,15 @@ import {
   parseMoneyInputToCents,
   taxLabelForCountry,
 } from "../domain/money";
+import {
+  PDF_ACCENT_PRESETS,
+  PDF_VALIDITY_OPTIONS,
+  compressLogoFile,
+  readPdfSettings,
+  resetPdfSettings,
+  savePdfSettings,
+  type PdfSettings,
+} from "../domain/pdf-settings";
 import { computeLocalStats, type StatsRange } from "../domain/quote-logic";
 import { useVelaStore } from "../store/use-vela-store";
 import type { CountryCode } from "../types/models";
@@ -44,8 +56,35 @@ export function SettingsScreen() {
   const [saving, setSaving] = useState(false);
 
   const [statsRange, setStatsRange] = useState<StatsRange>("30d");
+  const [pdfSettings, setPdfSettings] = useState<PdfSettings>(() => readPdfSettings());
   const [feedback, setFeedback] = useState("");
   const [sendingFeedback, setSendingFeedback] = useState(false);
+
+  function updatePdfField<K extends keyof PdfSettings>(key: K, value: PdfSettings[K]) {
+    setPdfSettings((prev) => ({ ...prev, [key]: value }));
+  }
+
+  function handleSavePdfSettings() {
+    const saved = savePdfSettings(pdfSettings);
+    setPdfSettings(saved);
+    setToast("PDF settings saved");
+  }
+
+  async function handleLogoUpload(file: File | null) {
+    if (!file) return;
+    try {
+      const dataUrl = await compressLogoFile(file);
+      updatePdfField("logoDataUrl", dataUrl);
+      setToast("Logo ready — tap Save PDF settings");
+    } catch (err) {
+      setToast(err instanceof Error ? err.message : "Could not load logo");
+    }
+  }
+
+  function handleResetPdfSettings() {
+    setPdfSettings(resetPdfSettings());
+    setToast("PDF settings reset to defaults");
+  }
 
   const currency = country === "IL" ? "ILS" : "USD";
   const sym = currencySymbol(currency);
@@ -249,6 +288,248 @@ export function SettingsScreen() {
             className="flex min-h-[48px] w-full items-center justify-center rounded-2xl bg-vela-accent text-sm font-semibold text-black disabled:opacity-50"
           >
             {saving ? "Saving…" : "Save settings"}
+          </button>
+        </section>
+
+        {/* Quote PDF Branding & Defaults */}
+        <section className="space-y-3.5 rounded-card border border-vela-border bg-vela-card p-4">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2 text-sm font-bold text-white">
+              <FileText className="h-4 w-4 text-vela-accent" />
+              Quote PDF settings
+            </div>
+            <button
+              type="button"
+              onClick={handleResetPdfSettings}
+              className="text-xs font-semibold text-vela-muted hover:text-white"
+            >
+              Reset
+            </button>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2.5">
+            {(["light", "dark"] as const).map((t) => (
+              <button
+                key={t}
+                type="button"
+                onClick={() => updatePdfField("theme", t)}
+                className={`rounded-xl border px-3 py-2 text-xs font-semibold ${
+                  pdfSettings.theme === t
+                    ? "border-vela-accent bg-vela-accentSoft text-white"
+                    : "border-vela-border bg-vela-surface text-vela-muted"
+                }`}
+              >
+                {t === "light" ? "Light (print-ready)" : "Dark (Vela)"}
+              </button>
+            ))}
+          </div>
+
+          <div>
+            <label className="mb-1.5 block text-[11px] text-vela-muted">Accent color</label>
+            <div className="flex flex-wrap items-center gap-2">
+              {PDF_ACCENT_PRESETS.map((preset) => (
+                <button
+                  key={preset.id}
+                  type="button"
+                  title={preset.label}
+                  aria-label={preset.label}
+                  onClick={() => updatePdfField("accentColor", preset.hex)}
+                  className={`h-7 w-7 rounded-full border-2 ${
+                    pdfSettings.accentColor.toUpperCase() === preset.hex.toUpperCase()
+                      ? "border-white scale-110"
+                      : "border-transparent"
+                  }`}
+                  style={{ backgroundColor: preset.hex }}
+                />
+              ))}
+            </div>
+          </div>
+
+          <div>
+            <label className="mb-1 block text-[11px] text-vela-muted">Quote validity</label>
+            <div className="grid grid-cols-4 gap-2">
+              {PDF_VALIDITY_OPTIONS.map((days) => (
+                <button
+                  key={days}
+                  type="button"
+                  onClick={() => updatePdfField("validityDays", days)}
+                  className={`rounded-xl border py-2 text-xs font-semibold ${
+                    pdfSettings.validityDays === days
+                      ? "border-vela-accent bg-vela-accentSoft text-white"
+                      : "border-vela-border bg-vela-surface text-vela-muted"
+                  }`}
+                >
+                  {days}d
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="space-y-2.5">
+            <div>
+              <label className="mb-1 block text-[11px] text-vela-muted">Business name</label>
+              <input
+                type="text"
+                maxLength={80}
+                value={pdfSettings.businessName}
+                onChange={(e) => updatePdfField("businessName", e.target.value)}
+                placeholder={contractor?.displayName || "Your business name"}
+                className="w-full rounded-xl border border-vela-border bg-vela-surface px-3 py-2 text-sm text-white placeholder-vela-dim focus:border-vela-accent focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label className="mb-1 block text-[11px] text-vela-muted">Contact line</label>
+              <input
+                type="text"
+                maxLength={120}
+                value={pdfSettings.contactLine}
+                onChange={(e) => updatePdfField("contactLine", e.target.value)}
+                placeholder={
+                  [contractor?.phone, contractor?.email].filter(Boolean).join(" · ") ||
+                  "Phone · Email · Website"
+                }
+                className="w-full rounded-xl border border-vela-border bg-vela-surface px-3 py-2 text-sm text-white placeholder-vela-dim focus:border-vela-accent focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label className="mb-1 block text-[11px] text-vela-muted">
+                {country === "IL" ? "Tax / Business ID (ע.מ. / ע.פ. / ח.פ.)" : "License / Tax ID"}
+              </label>
+              <input
+                type="text"
+                maxLength={80}
+                value={pdfSettings.licenseOrTaxId}
+                onChange={(e) => updatePdfField("licenseOrTaxId", e.target.value)}
+                placeholder={country === "IL" ? "e.g. ע.מ. 515253545" : "e.g. CA Lic #123456"}
+                className="w-full rounded-xl border border-vela-border bg-vela-surface px-3 py-2 text-sm text-white placeholder-vela-dim focus:border-vela-accent focus:outline-none"
+              />
+            </div>
+
+            {country === "IL" && (
+              <div>
+                <label className="mb-1 block text-[11px] text-vela-muted">
+                  VAT status label (shown when VAT is 0%)
+                </label>
+                <input
+                  type="text"
+                  maxLength={80}
+                  value={pdfSettings.taxStatusLabel}
+                  onChange={(e) => updatePdfField("taxStatusLabel", e.target.value)}
+                  placeholder="Osek Patur — VAT exempt"
+                  className="w-full rounded-xl border border-vela-border bg-vela-surface px-3 py-2 text-sm text-white placeholder-vela-dim focus:border-vela-accent focus:outline-none"
+                />
+              </div>
+            )}
+
+            <div>
+              <label className="mb-1 block text-[11px] text-vela-muted">Payment methods</label>
+              <input
+                type="text"
+                maxLength={160}
+                value={pdfSettings.paymentMethods}
+                onChange={(e) => updatePdfField("paymentMethods", e.target.value)}
+                placeholder={
+                  country === "IL"
+                    ? "Bit, PayBox, Bank Transfer"
+                    : "Zelle, Venmo, Check, Credit Card"
+                }
+                className="w-full rounded-xl border border-vela-border bg-vela-surface px-3 py-2 text-sm text-white placeholder-vela-dim focus:border-vela-accent focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label className="mb-1 block text-[11px] text-vela-muted">Terms & warranty note</label>
+              <textarea
+                rows={2}
+                maxLength={320}
+                value={pdfSettings.termsNote}
+                onChange={(e) => updatePdfField("termsNote", e.target.value)}
+                placeholder="1-year workmanship warranty. Change orders priced before work."
+                className="w-full rounded-xl border border-vela-border bg-vela-surface px-3 py-2 text-sm text-white placeholder-vela-dim focus:border-vela-accent focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label className="mb-1 block text-[11px] text-vela-muted">Custom footer</label>
+              <input
+                type="text"
+                maxLength={160}
+                value={pdfSettings.footerText}
+                onChange={(e) => updatePdfField("footerText", e.target.value)}
+                placeholder="Leave blank for default validity footer"
+                className="w-full rounded-xl border border-vela-border bg-vela-surface px-3 py-2 text-sm text-white placeholder-vela-dim focus:border-vela-accent focus:outline-none"
+              />
+            </div>
+          </div>
+
+          <div className="space-y-2 rounded-xl border border-vela-border bg-vela-surface p-3">
+            <div className="flex items-center justify-between gap-3">
+              <div className="text-xs font-semibold text-white">Logo (stored on device)</div>
+              <div className="flex items-center gap-2">
+                <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-vela-elevated px-2.5 py-1.5 text-xs font-semibold text-white">
+                  <ImagePlus className="h-3.5 w-3.5" />
+                  {pdfSettings.logoDataUrl ? "Replace" : "Upload"}
+                  <input
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp"
+                    className="hidden"
+                    onChange={(e) => {
+                      void handleLogoUpload(e.target.files?.[0] ?? null);
+                      e.target.value = "";
+                    }}
+                  />
+                </label>
+                {pdfSettings.logoDataUrl && (
+                  <button
+                    type="button"
+                    aria-label="Remove logo"
+                    onClick={() => updatePdfField("logoDataUrl", null)}
+                    className="rounded-lg bg-vela-elevated p-1.5 text-vela-muted hover:text-vela-danger"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+            </div>
+            {pdfSettings.logoDataUrl && (
+              <div className="inline-flex rounded-lg bg-white p-1.5">
+                <img
+                  src={pdfSettings.logoDataUrl}
+                  alt="PDF logo preview"
+                  className="max-h-10 max-w-[140px] object-contain"
+                />
+              </div>
+            )}
+          </div>
+
+          <div className="space-y-2 pt-1">
+            {(
+              [
+                ["showApprovalLink", "Include online approval link"],
+                ["showQrCode", "Include scannable QR code"],
+                ["showSignatureBlock", "Include printed signature line"],
+              ] as const
+            ).map(([key, label]) => (
+              <label key={key} className="flex items-center justify-between gap-3 text-xs text-white">
+                <span>{label}</span>
+                <input
+                  type="checkbox"
+                  checked={pdfSettings[key]}
+                  onChange={(e) => updatePdfField(key, e.target.checked)}
+                  className="h-4 w-4 accent-[#FF6B2C]"
+                />
+              </label>
+            ))}
+          </div>
+
+          <button
+            type="button"
+            onClick={handleSavePdfSettings}
+            className="flex min-h-[44px] w-full items-center justify-center rounded-2xl bg-vela-elevated text-sm font-semibold text-white hover:bg-vela-accent hover:text-black"
+          >
+            Save PDF settings
           </button>
         </section>
 

@@ -11,9 +11,11 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "bidi-js": "^1.1.0",
     "dexie": "^4.0.11",
     "jspdf": "^2.5.2",
     "lucide-react": "^0.475.0",
+    "qrcode-generator": "^2.0.4",
     "react": "18.3.1",
     "react-dom": "18.3.1",
     "react-router-dom": "^6.28.0",

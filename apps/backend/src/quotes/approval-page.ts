@@ -108,6 +108,7 @@ export type ApprovalPageLine = {
   quantityLabel: string;
   unitPriceLabel: string;
   amountLabel: string;
+  isTbd: boolean;
   roomName: string | null;
 };
 
@@ -117,12 +118,15 @@ export type ApprovalPageModel = {
   clientSentence: string | null;
   exclusions: string | null;
   customerName: string | null;
+  jobTitle: string | null;
   lines: ApprovalPageLine[];
+  tbdCount: number;
   subtotalLabel: string;
   vatLabel: string | null;
   vatPercent: number | null;
   taxLabel: string;
   totalLabel: string;
+  isRtl: boolean;
   token: string;
   seen: string;
 };
@@ -308,6 +312,16 @@ export function parseSnapshotPayload(value: unknown): CustomerQuotePayload | nul
   };
 }
 
+const HEBREW_RE = /[\u0590-\u05FF]/;
+
+function hasHebrewText(parts: Array<string | null | undefined>): boolean {
+  return parts.some((part) => typeof part === "string" && HEBREW_RE.test(part));
+}
+
+function tbdDisclaimer(count: number): string {
+  return `Excludes ${count} TBD ${count === 1 ? "item" : "items"}`;
+}
+
 export function approvalPageModel(args: {
   payload: CustomerQuotePayload;
   contractorDisplayName: string | null;
@@ -315,32 +329,48 @@ export function approvalPageModel(args: {
   token: string;
 }): ApprovalPageModel {
   const currency = args.payload.currencyCode === "ILS" ? "ILS" : "USD";
+  const contractorName = formatApprovalDisplayName(args.contractorDisplayName);
   const totals = args.payload.vatPercent == null
     ? null
     : quoteVatTotals(args.payload.totalCents, args.payload.vatPercent);
-  return {
-    contractorName: formatApprovalDisplayName(args.contractorDisplayName),
-    trade: formatApprovalTrade(args.contractorTrade),
-    clientSentence: args.payload.clientSentence,
-    exclusions: args.payload.exclusions,
-    customerName: args.payload.customerName,
-    lines: args.payload.lineItems.map((item) => ({
+  const lines: ApprovalPageLine[] = args.payload.lineItems.map((item) => {
+    const isTbd = item.unitPriceCents == null || item.unitPriceCents === 0;
+    return {
       name: capitalizeItemName(item.name),
       quantityLabel: quantityLabel(item.quantity, item.unit),
       unitPriceLabel: formatApprovalLineMoney(item.unitPriceCents, currency),
       amountLabel: formatApprovalLineMoney(
-        item.unitPriceCents == null || item.unitPriceCents === 0
-          ? null
-          : item.unitPriceCents * item.quantity,
+        isTbd ? null : Math.round(item.unitPriceCents! * item.quantity),
         currency,
       ),
+      isTbd,
       roomName: item.roomName,
-    })),
+    };
+  });
+  const tbdCount = lines.filter((line) => line.isTbd).length;
+  const isRtl = hasHebrewText([
+    contractorName,
+    args.payload.customerName,
+    args.payload.jobTitle,
+    args.payload.clientSentence,
+    args.payload.exclusions,
+    ...args.payload.lineItems.flatMap((item) => [item.name, item.roomName]),
+  ]);
+  return {
+    contractorName,
+    trade: formatApprovalTrade(args.contractorTrade),
+    clientSentence: args.payload.clientSentence,
+    exclusions: args.payload.exclusions,
+    customerName: args.payload.customerName,
+    jobTitle: args.payload.jobTitle ?? null,
+    lines,
+    tbdCount,
     subtotalLabel: formatMoneyCents(args.payload.totalCents, currency),
     vatPercent: totals ? totals.vatPercent : null,
     vatLabel: totals ? formatMoneyCents(totals.vatCents, currency) : null,
     taxLabel: taxLabelForCountry(args.payload.countryCode),
     totalLabel: formatMoneyCents(totals ? totals.totalCents : args.payload.totalCents, currency),
+    isRtl,
     token: args.token,
     seen: approvalSeenMoney(args.payload),
   };
@@ -406,26 +436,31 @@ body{font-family:-apple-system,BlinkMacSystemFont,Inter,"Segoe UI",Helvetica,Ari
 .hero-top{display:flex;justify-content:space-between;align-items:flex-start;gap:12px}
 h1{font-size:1.45rem;font-weight:700;letter-spacing:-0.02em;margin:0;color:#fff}
 .trade{display:inline-block;margin:8px 0 0;padding:3px 10px;border-radius:999px;background:rgba(255,107,44,.14);border:1px solid rgba(255,107,44,.32);color:#FF7D45;font-size:.72rem;font-weight:700;letter-spacing:.04em;text-transform:uppercase}
-.hero-meta{text-align:right;flex-shrink:0}
+.hero-meta{text-align:end;flex-shrink:0}
 .eyebrow{font-size:.7rem;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:#FF6B2C;margin:0 0 4px}
 .hero-total{font-size:1.35rem;font-weight:700;color:#fff;font-variant-numeric:tabular-nums;margin:0}
+.hero-tbd{font-size:.72rem;font-weight:600;color:#FF7D45;margin:3px 0 0}
 .prepared{margin-top:14px;padding-top:12px;border-top:1px solid #2E2E2E}
 .prepared-label{font-size:.68rem;font-weight:700;letter-spacing:.07em;text-transform:uppercase;color:#7A7A7A;margin:0 0 2px}
 .prepared-name{font-size:1rem;font-weight:600;color:#fff;margin:0}
+.prepared-job{font-size:.88rem;color:#A8A8A8;margin:2px 0 0}
 .decision{padding:14px 16px;border-radius:14px;font-size:.95rem;font-weight:600;margin:0 0 18px;border:1px solid rgba(111,207,151,.35);background:rgba(111,207,151,.12);color:#6FCF97}
 .decision.declined{border-color:rgba(227,93,93,.35);background:rgba(227,93,93,.12);color:#E35D5D}
 .room-head{display:flex;justify-content:space-between;align-items:center;margin:20px 2px 10px;font-size:.74rem;font-weight:700;letter-spacing:.07em;text-transform:uppercase;color:#A8A8A8}
 .cards{display:flex;flex-direction:column;gap:8px}
 .card{display:flex;justify-content:space-between;align-items:center;gap:12px;background:#1E1E1E;border:1px solid #2E2E2E;border-radius:16px;padding:14px 16px}
+.card.tbd{border-inline-start:3px solid #FF6B2C}
 .card-main{min-width:0;flex:1}
 .card-name{font-size:1rem;font-weight:600;color:#fff;margin:0}
 .card-sub{font-size:.82rem;color:#A8A8A8;margin:3px 0 0;font-variant-numeric:tabular-nums}
 .card-amt{font-size:1.05rem;font-weight:700;color:#fff;white-space:nowrap;font-variant-numeric:tabular-nums}
-.summary{background:#181818;border:1px solid #3F3F3F;border-left:4px solid #FF6B2C;border-radius:16px;padding:16px 18px;margin:20px 0}
+.card-amt.tbd{color:#FF7D45;font-size:.9rem}
+.summary{background:#181818;border:1px solid #3F3F3F;border-inline-start:4px solid #FF6B2C;border-radius:16px;padding:16px 18px;margin:20px 0}
 .total-row{display:flex;justify-content:space-between;align-items:baseline;font-size:.92rem;color:#A8A8A8;margin:0 0 8px;font-variant-numeric:tabular-nums}
 .total{display:flex;justify-content:space-between;align-items:baseline;font-size:1.35rem;font-weight:700;color:#fff;margin:6px 0 0;padding-top:10px;border-top:1px solid #2E2E2E;font-variant-numeric:tabular-nums}
 .total.solo{margin:0;padding-top:0;border-top:0}
 .total-label{font-size:.82rem;font-weight:700;letter-spacing:.07em;text-transform:uppercase;color:#A8A8A8}
+.tbd-note{font-size:.78rem;font-weight:600;color:#FF7D45;margin:6px 0 0}
 .assumptions{background:#181818;border:1px solid #2E2E2E;border-radius:16px;padding:14px 16px;margin:0 0 12px}
 .assumptions h2{font-size:.72rem;font-weight:700;letter-spacing:.07em;text-transform:uppercase;color:#A8A8A8;margin:0 0 6px}
 .sentence{white-space:pre-wrap;margin:0;font-size:.92rem;color:#E5E5E5}
@@ -436,11 +471,24 @@ button{appearance:none;width:100%;min-height:52px;font-size:1rem;border-radius:1
 .decline{background:#1E1E1E;color:#A8A8A8;border:1px solid #2E2E2E}
 .neutral-card{background:#181818;border:1px solid #2E2E2E;border-radius:18px;padding:28px 20px;margin:48px 0;text-align:center}
 .neutral{font-size:1.05rem;color:#E5E5E5;margin:0}
-.foot{margin-top:32px;padding-top:14px;border-top:1px solid #222;text-align:center;font-size:.75rem;color:#7A7A7A}`;
+.foot{margin-top:32px;padding-top:14px;border-top:1px solid #222;text-align:center;font-size:.75rem;color:#7A7A7A}
+@media print{
+  body{background:#fff;color:#111827;padding:0}
+  .bar{position:static;height:4px;margin-bottom:12px}
+  .wrap{max-width:none;padding-top:0}
+  .hero,.card,.summary,.assumptions,.neutral-card{background:#fff;border-color:#d1d5db;color:#111827}
+  h1,.hero-total,.prepared-name,.card-name,.card-amt,.total,.neutral{color:#111827}
+  .card-sub,.prepared-job,.total-row,.sentence,.foot,.prepared-label,.total-label,.room-head,.assumptions h2{color:#4b5563}
+  .trade{background:#fff7ed;border-color:#fdba74;color:#c2410c}
+  .card-amt.tbd,.hero-tbd,.tbd-note,.eyebrow{color:#c2410c}
+  .actions{display:none!important}
+  .hero,.card,.summary,.assumptions{break-inside:avoid;page-break-inside:avoid}
+}`;
 
-function htmlDocument(title: string, main: string): string {
+function htmlDocument(title: string, main: string, isRtl = false): string {
+  const langAttr = isRtl ? ` lang="he" dir="rtl"` : ` lang="en"`;
   return `<!DOCTYPE html>
-<html lang="en">
+<html${langAttr}>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -517,22 +565,35 @@ function groupApprovalLines(
 function renderLineCard(line: ApprovalPageLine): string {
   const detail = line.unitPriceLabel
     ? `${line.quantityLabel} × ${line.unitPriceLabel}`
-    : line.quantityLabel;
-  return `<div class="card">
+    : `${line.quantityLabel} · price TBD`;
+  const amtHtml = line.isTbd
+    ? `<div class="card-amt tbd">TBD</div>`
+    : `<div class="card-amt">${escapeHtml(line.amountLabel)}</div>`;
+  return `<div class="card${line.isTbd ? " tbd" : ""}">
 <div class="card-main">
 <p class="card-name">${escapeHtml(line.name)}</p>
 <p class="card-sub">${escapeHtml(detail)}</p>
 </div>
-${line.amountLabel ? `<div class="card-amt">${escapeHtml(line.amountLabel)}</div>` : ""}
+${amtHtml}
 </div>`;
 }
 
 function renderQuoteBody(page: ApprovalPageModel, decisionHtml: string, actionsHtml: string): string {
   const title = page.contractorName ?? "Quote";
   const trade = page.trade ? `<p class="trade">${escapeHtml(page.trade)}</p>` : "";
-  const prepared = page.customerName
-    ? `<div class="prepared"><p class="prepared-label">Prepared for</p><p class="prepared-name">${escapeHtml(page.customerName)}</p></div>`
+  const preparedParts: string[] = [];
+  if (page.customerName) {
+    preparedParts.push(`<p class="prepared-name">${escapeHtml(page.customerName)}</p>`);
+  }
+  if (page.jobTitle) {
+    preparedParts.push(`<p class="prepared-job">${escapeHtml(page.jobTitle)}</p>`);
+  }
+  const prepared = preparedParts.length > 0
+    ? `<div class="prepared"><p class="prepared-label">Prepared for</p>${preparedParts.join("")}</div>`
     : "";
+  const tbdText = page.tbdCount > 0 ? tbdDisclaimer(page.tbdCount) : null;
+  const heroTbd = tbdText ? `<p class="hero-tbd">${escapeHtml(tbdText)}</p>` : "";
+  const summaryTbd = tbdText ? `<p class="tbd-note">${escapeHtml(tbdText)}</p>` : "";
   const sentence = page.clientSentence
     ? `<section class="assumptions"><h2>Note</h2><p class="sentence">${escapeHtml(page.clientSentence)}</p></section>`
     : "";
@@ -563,6 +624,7 @@ ${trade}
 <div class="hero-meta">
 <p class="eyebrow">Estimate</p>
 <p class="hero-total">${escapeHtml(page.totalLabel)}</p>
+${heroTbd}
 </div>
 </div>
 ${prepared}
@@ -573,10 +635,12 @@ ${sectionsHtml}
 ${subtotalHtml}
 ${vatHtml}
 <p class="total${hasTax ? "" : " solo"}"><span class="total-label">Total</span><span>${escapeHtml(page.totalLabel)}</span></p>
+${summaryTbd}
 </section>
 ${sentence}
 ${excluded}
 ${actionsHtml}`,
+    page.isRtl,
   );
 }
 
