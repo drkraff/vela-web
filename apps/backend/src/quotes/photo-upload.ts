@@ -129,6 +129,7 @@ export async function attachQuotePhoto(
       ? (err as { code: unknown }).code
       : undefined;
     if (code !== "23505") {
+      await deleteOrphanedPhotoObject(r2Key, deleteFromR2, deps.warnOrphan);
       throw err;
     }
   }

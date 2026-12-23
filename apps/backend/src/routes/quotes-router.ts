@@ -17,9 +17,13 @@ import {
   nestPhotos,
   type QuoteAttachmentRow,
 } from "../quotes/photos.js";
-import { getFromR2 as getFromR2Default } from "../services/r2.js";
+import {
+  deleteFromR2 as deleteFromR2Default,
+  getFromR2 as getFromR2Default,
+} from "../services/r2.js";
 import { isUuid } from "../uuid.js";
 import { photoFeatureGate } from "../env/optional-features.js";
+import { createPhotoUploadLimiter } from "../quotes/photo-upload-limiter.js";
 import { createSendLimiter } from "../quotes/send-limiter.js";
 import {
   LINE_ITEM_COLUMNS,
@@ -43,7 +47,9 @@ export type QuotesRouterDeps = {
   withTransaction: <T>(fn: (query: QuotesRouteQuery) => Promise<T>) => Promise<T>;
   authenticate?: RequestHandler;
   getFromR2?: (key: string) => Promise<Buffer>;
+  deleteFromR2?: (key: string) => Promise<void>;
   sendLimiter?: RequestHandler;
+  photoUploadLimiter?: RequestHandler;
 };
 
 function rejectUnlessUuid(res: Response, id: string, error: string): boolean {
@@ -74,7 +80,9 @@ export function createQuotesRouter(deps: QuotesRouterDeps): Router {
   const runQuery = deps.query;
   const authenticate = deps.authenticate ?? authenticateToken;
   const readPhoto = deps.getFromR2 ?? getFromR2Default;
+  const deletePhoto = deps.deleteFromR2 ?? deleteFromR2Default;
   const sendLimiter = deps.sendLimiter ?? createSendLimiter();
+  const photoUploadLimiter = deps.photoUploadLimiter ?? createPhotoUploadLimiter();
   const router = Router();
 
   const photoUpload = multer({
@@ -263,6 +271,7 @@ export function createQuotesRouter(deps: QuotesRouterDeps): Router {
     authenticate,
     rejectBadQuoteId,
     photoFeatureGate,
+    photoUploadLimiter,
     photoUpload.single("photo"),
     async (req: Request, res: Response): Promise<void> => {
       try {
@@ -358,10 +367,11 @@ export function createQuotesRouter(deps: QuotesRouterDeps): Router {
       if (rejectUnlessUuid(res, id, "Quote not found")) {
         return;
       }
-      const outcome = await applyQuoteDelete(runQuery, {
-        quoteId: id,
-        contractorId,
-      });
+      const outcome = await applyQuoteDelete(
+        runQuery,
+        { quoteId: id, contractorId },
+        { deleteFromR2: deletePhoto },
+      );
       res.status(outcome.status).json(outcome.json);
     } catch (err) {
       logRequestFailure(req, err, "DELETE /quotes/:id error");

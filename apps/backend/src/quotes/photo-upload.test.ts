@@ -410,4 +410,92 @@ describe("attachQuotePhoto", () => {
     assert.equal(outcome.status, 200);
     assert.equal(deleted, 0);
   });
+
+  it("deletes the uploaded R2 object and rethrows when INSERT fails with a non-23505 error", async () => {
+    const dbError = Object.assign(new Error("insert exploded"), { code: "23503" });
+    const deleted: string[] = [];
+    const expectedKey = `photos/${CONTRACTOR_ID}/${ATTACHMENT_ID}.jpg`;
+    const queryFn = mock.fn(async (sql: string) => {
+      if (sql.includes("FROM quotes")) {
+        return { rows: [{ id: QUOTE_ID, status: "draft_local" }] };
+      }
+      if (sql.includes("FROM quote_attachments")) {
+        return { rows: [] };
+      }
+      if (sql.includes("INSERT INTO quote_attachments")) {
+        throw dbError;
+      }
+      return { rows: [] };
+    });
+
+    await assert.rejects(
+      () =>
+        attachQuotePhoto(
+          queryFn,
+          {
+            quoteId: QUOTE_ID,
+            contractorId: CONTRACTOR_ID,
+            file: jpegFile,
+            clientId: CLIENT_ID,
+            newAttachmentId: ATTACHMENT_ID,
+          },
+          {
+            uploadToR2: async () => {},
+            deleteFromR2: async (key) => {
+              deleted.push(key);
+            },
+          },
+        ),
+      (err) => err === dbError,
+    );
+    assert.deepEqual(deleted, [expectedKey]);
+  });
+
+  it("still rethrows the original INSERT error and warns if orphan R2 cleanup also fails", async () => {
+    const dbError = Object.assign(new Error("db write failed"), { code: "57014" });
+    const warnings: { msg: string; r2Key: string; error: { name: string; message: string } }[] = [];
+    let deleteAttempts = 0;
+    const expectedKey = `photos/${CONTRACTOR_ID}/${ATTACHMENT_ID}.jpg`;
+    const queryFn = mock.fn(async (sql: string) => {
+      if (sql.includes("FROM quotes")) {
+        return { rows: [{ id: QUOTE_ID, status: "draft_local" }] };
+      }
+      if (sql.includes("FROM quote_attachments")) {
+        return { rows: [] };
+      }
+      if (sql.includes("INSERT INTO quote_attachments")) {
+        throw dbError;
+      }
+      return { rows: [] };
+    });
+
+    await assert.rejects(
+      () =>
+        attachQuotePhoto(
+          queryFn,
+          {
+            quoteId: QUOTE_ID,
+            contractorId: CONTRACTOR_ID,
+            file: jpegFile,
+            clientId: CLIENT_ID,
+            newAttachmentId: ATTACHMENT_ID,
+          },
+          {
+            uploadToR2: async () => {},
+            deleteFromR2: async () => {
+              deleteAttempts += 1;
+              throw new Error("r2 unavailable");
+            },
+            warnOrphan: (fields) => {
+              warnings.push(fields);
+            },
+          },
+        ),
+      (err) => err === dbError,
+    );
+    assert.equal(deleteAttempts, 2);
+    assert.equal(warnings.length, 1);
+    assert.equal(warnings[0]?.msg, "orphaned_photo_object");
+    assert.equal(warnings[0]?.r2Key, expectedKey);
+  });
 });
