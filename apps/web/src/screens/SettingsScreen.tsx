@@ -56,7 +56,9 @@ export function SettingsScreen() {
   const [saving, setSaving] = useState(false);
 
   const [statsRange, setStatsRange] = useState<StatsRange>("30d");
-  const [pdfSettings, setPdfSettings] = useState<PdfSettings>(() => readPdfSettings());
+  const [pdfSettings, setPdfSettings] = useState<PdfSettings>(() =>
+    readPdfSettings(contractor?.id),
+  );
   const [feedback, setFeedback] = useState("");
   const [sendingFeedback, setSendingFeedback] = useState(false);
 
@@ -65,7 +67,7 @@ export function SettingsScreen() {
   }
 
   function handleSavePdfSettings() {
-    const saved = savePdfSettings(pdfSettings);
+    const saved = savePdfSettings(pdfSettings, contractor?.id);
     setPdfSettings(saved);
     setToast("PDF settings saved");
   }
@@ -82,7 +84,7 @@ export function SettingsScreen() {
   }
 
   function handleResetPdfSettings() {
-    setPdfSettings(resetPdfSettings());
+    setPdfSettings(resetPdfSettings(contractor?.id));
     setToast("PDF settings reset to defaults");
   }
 

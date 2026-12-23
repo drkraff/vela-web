@@ -324,7 +324,7 @@ export async function buildCustomerQuotePdfDoc(
   renderedText: string[];
 }> {
   const { jsPDF: JsPDF } = await import("jspdf");
-  const settings = normalizePdfSettings(rawSettings ?? readPdfSettings());
+  const settings = normalizePdfSettings(rawSettings ?? readPdfSettings(contractor?.id));
   const payload = toCustomerQuotePayload(quote, contractor);
   const format: "a4" | "letter" = payload.countryCode === "IL" ? "a4" : "letter";
   const palette = buildPalette(settings.theme, settings.accentColor);

@@ -128,12 +128,33 @@ export function normalizePdfSettings(raw: unknown): PdfSettings {
   };
 }
 
-export function readPdfSettings(): PdfSettings {
+export function pdfSettingsKeyForContractor(
+  contractorId: string | null | undefined,
+): string | null {
+  const trimmed = typeof contractorId === "string" ? contractorId.trim() : "";
+  if (!trimmed) return null;
+  return `${PDF_SETTINGS_KEY}:${trimmed}`;
+}
+
+export function clearLegacyPdfSettings(): void {
+  if (typeof localStorage === "undefined") return;
+  try {
+    localStorage.removeItem(PDF_SETTINGS_KEY);
+  } catch {
+  }
+}
+
+export function readPdfSettings(contractorId: string | null | undefined): PdfSettings {
   if (typeof localStorage === "undefined") {
     return { ...DEFAULT_PDF_SETTINGS };
   }
+  clearLegacyPdfSettings();
+  const key = pdfSettingsKeyForContractor(contractorId);
+  if (!key) {
+    return { ...DEFAULT_PDF_SETTINGS };
+  }
   try {
-    const raw = localStorage.getItem(PDF_SETTINGS_KEY);
+    const raw = localStorage.getItem(key);
     if (!raw) return { ...DEFAULT_PDF_SETTINGS };
     return normalizePdfSettings(JSON.parse(raw));
   } catch {
@@ -141,24 +162,29 @@ export function readPdfSettings(): PdfSettings {
   }
 }
 
-export function savePdfSettings(settings: PdfSettings): PdfSettings {
+export function savePdfSettings(
+  settings: PdfSettings,
+  contractorId: string | null | undefined,
+): PdfSettings {
   const normalized = normalizePdfSettings(settings);
-  if (typeof localStorage !== "undefined") {
+  clearLegacyPdfSettings();
+  const key = pdfSettingsKeyForContractor(contractorId);
+  if (key && typeof localStorage !== "undefined") {
     try {
-      localStorage.setItem(PDF_SETTINGS_KEY, JSON.stringify(normalized));
+      localStorage.setItem(key, JSON.stringify(normalized));
     } catch {
-      // Storage quota exceeded — keep app functional
     }
   }
   return normalized;
 }
 
-export function resetPdfSettings(): PdfSettings {
-  if (typeof localStorage !== "undefined") {
+export function resetPdfSettings(contractorId: string | null | undefined): PdfSettings {
+  clearLegacyPdfSettings();
+  const key = pdfSettingsKeyForContractor(contractorId);
+  if (key && typeof localStorage !== "undefined") {
     try {
-      localStorage.removeItem(PDF_SETTINGS_KEY);
+      localStorage.removeItem(key);
     } catch {
-      // Ignore storage errors
     }
   }
   return { ...DEFAULT_PDF_SETTINGS };
