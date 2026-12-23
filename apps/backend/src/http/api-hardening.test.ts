@@ -8,7 +8,13 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import express from "express";
 import { createAuthLimiter } from "../auth/auth-limiter.js";
-import { applyApiHardening } from "./api-hardening.js";
+import {
+  DEFAULT_API_CSP,
+  HSTS_HEADER_VALUE,
+  applyApiHardening,
+} from "./api-hardening.js";
+import { createApprovalRouter } from "../routes/approval-router.js";
+import { createApprovalLimiter, APPROVAL_SECURITY_HEADERS } from "../quotes/approval-security.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -84,6 +90,8 @@ describe("applyApiHardening", () => {
       assert.equal(probe.headers.get("x-content-type-options"), "nosniff");
       assert.equal(probe.headers.get("x-frame-options"), "DENY");
       assert.equal(probe.headers.get("referrer-policy"), "no-referrer");
+      assert.equal(probe.headers.get("content-security-policy"), DEFAULT_API_CSP);
+      assert.equal(probe.headers.get("strict-transport-security"), null);
       assert.equal(probe.headers.get("x-powered-by"), null);
 
       const spoofed = await post(
@@ -94,6 +102,65 @@ describe("applyApiHardening", () => {
       assert.equal(spoofed.body.ip, "203.0.113.50");
     } finally {
       await server.close();
+    }
+  });
+
+  it("emits HSTS without includeSubDomains only in production and keeps /q/* CSP", async () => {
+    const prodApp = express();
+    applyApiHardening(prodApp, "production");
+    prodApp.get("/health", (_req, res) => {
+      res.json({ ok: true });
+    });
+    prodApp.use(
+      "/q",
+      createApprovalRouter({
+        queryFn: async () => ({ rows: [] }),
+        limiter: createApprovalLimiter({ max: 20, validate: false }),
+      }),
+    );
+
+    const devApp = express();
+    applyApiHardening(devApp, "development");
+    devApp.get("/health", (_req, res) => {
+      res.json({ ok: true });
+    });
+
+    const prod = await listen(prodApp);
+    const dev = await listen(devApp);
+    try {
+      const prodHealth = await fetch(`${prod.url}/health`);
+      assert.equal(prodHealth.status, 200);
+      assert.equal(prodHealth.headers.get("strict-transport-security"), HSTS_HEADER_VALUE);
+      assert.equal(HSTS_HEADER_VALUE, "max-age=31536000");
+      assert.equal(prodHealth.headers.get("strict-transport-security")?.includes("includeSubDomains"), false);
+      assert.equal(
+        prodHealth.headers.get("content-security-policy"),
+        "default-src 'none'; frame-ancestors 'none'",
+      );
+
+      const prodApproval = await fetch(`${prod.url}/q/not-a-token`);
+      assert.equal(prodApproval.status, 404);
+      assert.equal(prodApproval.headers.get("strict-transport-security"), "max-age=31536000");
+      assert.equal(
+        prodApproval.headers.get("content-security-policy"),
+        APPROVAL_SECURITY_HEADERS["Content-Security-Policy"],
+      );
+      assert.match(prodApproval.headers.get("content-security-policy") ?? "", /script-src 'none'/);
+      assert.equal(
+        prodApproval.headers.get("referrer-policy"),
+        APPROVAL_SECURITY_HEADERS["Referrer-Policy"],
+      );
+
+      const devHealth = await fetch(`${dev.url}/health`);
+      assert.equal(devHealth.status, 200);
+      assert.equal(devHealth.headers.get("strict-transport-security"), null);
+      assert.equal(
+        devHealth.headers.get("content-security-policy"),
+        "default-src 'none'; frame-ancestors 'none'",
+      );
+    } finally {
+      await prod.close();
+      await dev.close();
     }
   });
 });
