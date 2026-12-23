@@ -1,9 +1,8 @@
-import { Router, Request, Response } from "express";
+import { Router, Request, Response, type RequestHandler } from "express";
 import bcrypt from "bcrypt";
 import jwt from "jsonwebtoken";
-import { query, withTransaction } from "../db/connection.js";
 import { logRequestFailure } from "../log/logger.js";
-import { authLimiter } from "../auth/auth-limiter.js";
+import { authLimiter, logoutLimiter } from "../auth/auth-limiter.js";
 import { contractorPublicFromRow, type ContractorRow } from "../auth/contractor-public.js";
 import {
   ContractorPayload,
@@ -22,12 +21,36 @@ import {
   rotateRefreshToken,
 } from "../auth/refresh.js";
 import {
+  DUMMY_BCRYPT_HASH,
   PASSWORD_TOO_LONG,
+  parseRegisterDisplayName,
   passwordExceedsBcryptLimit,
   passwordPolicyError,
 } from "../auth/password.js";
 
-export const router = Router();
+export type AuthRouteQuery = (
+  text: string,
+  params?: unknown[],
+) => Promise<{ rows: unknown[] }>;
+
+export type AuthRouterDeps = {
+  query?: AuthRouteQuery;
+  withTransaction?: <T>(fn: (query: AuthRouteQuery) => Promise<T>) => Promise<T>;
+  authLimiter?: RequestHandler;
+  logoutLimiter?: RequestHandler;
+};
+
+const defaultQuery: AuthRouteQuery = async (text, params) => {
+  const { query } = await import("../db/connection.js");
+  return query(text, params);
+};
+
+const defaultWithTransaction = async <T>(
+  fn: (query: AuthRouteQuery) => Promise<T>,
+): Promise<T> => {
+  const { withTransaction } = await import("../db/connection.js");
+  return withTransaction(fn);
+};
 
 const SALT_ROUNDS = 12;
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -40,20 +63,27 @@ function generateAccessToken(payload: ContractorPayload): string {
   return jwt.sign(payload, secret, { algorithm: "HS256", expiresIn: "15m" });
 }
 
-async function issueTokenPair(contractorId: string, email: string | null, phone: string | null): Promise<TokenPair> {
-  const payload: ContractorPayload = { contractorId, email, phone };
-  const accessToken = generateAccessToken(payload);
-  const refreshToken = generateRefreshToken();
-  const tokenHash = hashRefreshToken(refreshToken);
+export function createAuthRouter(deps: AuthRouterDeps = {}): Router {
+  const router = Router();
+  const runQuery = deps.query ?? defaultQuery;
+  const runInTransaction = deps.withTransaction ?? defaultWithTransaction;
+  const runAuthLimiter = deps.authLimiter ?? authLimiter;
+  const runLogoutLimiter = deps.logoutLimiter ?? logoutLimiter;
 
-  await query(INSERT_REFRESH_TOKEN_SQL, [contractorId, tokenHash]);
+  async function issueTokenPair(contractorId: string, email: string | null, phone: string | null): Promise<TokenPair> {
+    const payload: ContractorPayload = { contractorId, email, phone };
+    const accessToken = generateAccessToken(payload);
+    const refreshToken = generateRefreshToken();
+    const tokenHash = hashRefreshToken(refreshToken);
 
-  return { accessToken, refreshToken };
-}
+    await runQuery(INSERT_REFRESH_TOKEN_SQL, [contractorId, tokenHash]);
+
+    return { accessToken, refreshToken };
+  }
 
 // ── POST /register ────────────────────────────────────────────────────────────
 
-router.post("/register", authLimiter, async (req: Request, res: Response): Promise<void> => {
+router.post("/register", runAuthLimiter, async (req: Request, res: Response): Promise<void> => {
   try {
     const body = req.body as RegisterBody;
     const { password, displayName } = body;
@@ -64,6 +94,11 @@ router.post("/register", authLimiter, async (req: Request, res: Response): Promi
     const policyError = passwordPolicyError(password);
     if (policyError) {
       res.status(400).json({ error: policyError });
+      return;
+    }
+    const parsedDisplayName = parseRegisterDisplayName(displayName);
+    if (!parsedDisplayName.ok) {
+      res.status(400).json({ error: parsedDisplayName.error });
       return;
     }
     if (!email && !phoneRaw) {
@@ -86,11 +121,11 @@ router.post("/register", authLimiter, async (req: Request, res: Response): Promi
 
     const passwordHash = await bcrypt.hash(password, SALT_ROUNDS);
 
-    const result = await query(
+    const result = await runQuery(
       `INSERT INTO contractors (email, phone, password_hash, display_name)
        VALUES ($1, $2, $3, $4)
        RETURNING id, email, phone, display_name, trade, hourly_rate_cents, markup_percent, currency_code, unit_system, vat_percent, country_code`,
-      [email || null, phone, passwordHash, displayName ?? null]
+      [email || null, phone, passwordHash, parsedDisplayName.value]
     );
 
     const contractor = contractorPublicFromRow(result.rows[0] as ContractorRow);
@@ -114,16 +149,16 @@ router.post("/register", authLimiter, async (req: Request, res: Response): Promi
 
 // ── POST /login ───────────────────────────────────────────────────────────────
 
-router.post("/login", authLimiter, async (req: Request, res: Response): Promise<void> => {
+router.post("/login", runAuthLimiter, async (req: Request, res: Response): Promise<void> => {
   try {
     const body = req.body as LoginBody;
     const { email, phone, password } = body;
 
-    if (!password) {
+    if (typeof password !== "string" || !password) {
       res.status(400).json({ error: "Password is required" });
       return;
     }
-    if (typeof password === "string" && passwordExceedsBcryptLimit(password)) {
+    if (passwordExceedsBcryptLimit(password)) {
       res.status(400).json({ error: PASSWORD_TOO_LONG });
       return;
     }
@@ -148,14 +183,14 @@ router.post("/login", authLimiter, async (req: Request, res: Response): Promise<
     // can return a different contractor when the payload mixes both fields.
     const result =
       identifier.field === "email"
-        ? await query(
+        ? await runQuery(
             `SELECT id, email, phone, display_name, trade, hourly_rate_cents, markup_percent, currency_code, unit_system, vat_percent, country_code, password_hash
              FROM contractors
              WHERE LOWER(email) = LOWER($1)
              LIMIT 1`,
             [identifier.value]
           )
-        : await query(
+        : await runQuery(
             `SELECT id, email, phone, display_name, trade, hourly_rate_cents, markup_percent, currency_code, unit_system, vat_percent, country_code, password_hash
              FROM contractors
              WHERE phone = $1
@@ -164,6 +199,7 @@ router.post("/login", authLimiter, async (req: Request, res: Response): Promise<
           );
 
     if (result.rows.length === 0) {
+      await bcrypt.compare(password, DUMMY_BCRYPT_HASH);
       res.status(401).json({ error: "Invalid credentials" });
       return;
     }
@@ -191,17 +227,21 @@ router.post("/login", authLimiter, async (req: Request, res: Response): Promise<
 
 // ── POST /refresh ─────────────────────────────────────────────────────────────
 
-router.post("/refresh", authLimiter, async (req: Request, res: Response): Promise<void> => {
+router.post("/refresh", runAuthLimiter, async (req: Request, res: Response): Promise<void> => {
   try {
     const body = req.body as RefreshBody;
     const { refreshToken } = body;
 
-    if (!refreshToken) {
+    if (refreshToken === undefined || refreshToken === null || refreshToken === "") {
       res.status(400).json({ error: "refreshToken is required" });
       return;
     }
+    if (typeof refreshToken !== "string") {
+      res.status(400).json({ error: "refreshToken must be a string" });
+      return;
+    }
 
-    const outcome = await withTransaction((txQuery) =>
+    const outcome = await runInTransaction((txQuery) =>
       rotateRefreshToken(txQuery, {
         refreshToken,
         signAccessToken: generateAccessToken,
@@ -217,14 +257,18 @@ router.post("/refresh", authLimiter, async (req: Request, res: Response): Promis
 
 // ── POST /logout ──────────────────────────────────────────────────────────────
 
-router.post("/logout", async (req: Request, res: Response): Promise<void> => {
+router.post("/logout", runLogoutLimiter, async (req: Request, res: Response): Promise<void> => {
   try {
     const body = req.body as LogoutBody;
     const { refreshToken } = body;
 
+    if (refreshToken !== undefined && refreshToken !== null && typeof refreshToken !== "string") {
+      res.status(400).json({ error: "refreshToken must be a string" });
+      return;
+    }
     if (refreshToken) {
       const tokenHash = hashRefreshToken(refreshToken);
-      await query(
+      await runQuery(
         `UPDATE refresh_tokens SET revoked_at = NOW() WHERE token_hash = $1`,
         [tokenHash]
       );
@@ -237,3 +281,8 @@ router.post("/logout", async (req: Request, res: Response): Promise<void> => {
     res.status(500).json({ error: "Internal server error" });
   }
 });
+
+  return router;
+}
+
+export const router = createAuthRouter();
