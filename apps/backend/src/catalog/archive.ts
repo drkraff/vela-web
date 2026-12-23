@@ -1,3 +1,5 @@
+import { isUuid } from "../uuid.js";
+
 export type ArchivePatchParseResult =
   | { ok: true; archived: boolean }
   | { ok: false; error: string };
@@ -80,6 +82,9 @@ export async function applyCatalogArchivePatch(
   queryFn: ArchiveQueryFn,
   args: { itemId: string; contractorId: string; body: unknown },
 ): Promise<{ status: number; json: { archived: boolean } | { error: string } }> {
+  if (!isUuid(args.itemId)) {
+    return { status: 404, json: { error: "Item not found" } };
+  }
   const plan = planArchivePatch(args.itemId, args.contractorId, args.body);
   if (!plan.ok) {
     return { status: 400, json: { error: plan.error } };

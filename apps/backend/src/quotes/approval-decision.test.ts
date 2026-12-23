@@ -11,6 +11,7 @@ import {
   SELECT_APPROVAL_FOR_UPDATE_SQL,
 } from "./approval-page.js";
 import { generateApprovalToken, hashApprovalToken } from "./approval-token.js";
+import { approvalSeenMoney } from "./customer-payload.js";
 import type { SnapshotQueryFn } from "./quote-snapshot.js";
 
 const QUOTE_ID = "11111111-1111-4111-8111-111111111111";
@@ -209,6 +210,7 @@ describe("approval decision transaction", () => {
       { name: "Faucet", quantity: 1, unitPriceCents: 25000, unit: "each", roomName: null },
     ],
   };
+  const seenBody = () => new URLSearchParams({ seen: approvalSeenMoney(payload) });
 
   it("holds FOR UPDATE across approve so a concurrent decline cannot interleave", async () => {
     const token = generateApprovalToken();
@@ -223,9 +225,17 @@ describe("approval decision transaction", () => {
     const app = appFor(store);
     const server = await listen(app);
     try {
-      const approve = fetch(`${server.url}/q/${token}/approve`, { method: "POST" });
+      const approve = fetch(`${server.url}/q/${token}/approve`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: seenBody(),
+      });
       await firstLocked.promise;
-      const decline = fetch(`${server.url}/q/${token}/decline`, { method: "POST" });
+      const decline = fetch(`${server.url}/q/${token}/decline`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: seenBody(),
+      });
       await waiterBlocked.promise;
       assert.equal(store.waiters, 1);
       assert.equal(store.committed.status, "sent");
@@ -258,14 +268,22 @@ describe("approval decision transaction", () => {
     const app = appFor(store);
     const server = await listen(app);
     try {
-      const failed = await fetch(`${server.url}/q/${token}/approve`, { method: "POST" });
+      const failed = await fetch(`${server.url}/q/${token}/approve`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: seenBody(),
+      });
       const failedHtml = await failed.text();
       assert.equal(failed.status, 500);
       assert.equal(failedHtml, "Something went wrong.");
       assert.equal(store.committed.status, "sent");
       assert.equal(store.committed.approved_at, null);
 
-      const ok = await fetch(`${server.url}/q/${token}/decline`, { method: "POST" });
+      const ok = await fetch(`${server.url}/q/${token}/decline`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: seenBody(),
+      });
       const html = await ok.text();
       assert.equal(ok.status, 200);
       assert.match(html, /You declined this quote/);
@@ -284,17 +302,29 @@ describe("approval decision transaction", () => {
     const app = appFor(store);
     const server = await listen(app);
     try {
-      const first = await fetch(`${server.url}/q/${token}/approve`, { method: "POST" });
+      const first = await fetch(`${server.url}/q/${token}/approve`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: seenBody(),
+      });
       const firstHtml = await first.text();
       assert.equal(first.status, 200);
       assert.match(firstHtml, /You approved this quote/);
 
-      const again = await fetch(`${server.url}/q/${token}/approve`, { method: "POST" });
+      const again = await fetch(`${server.url}/q/${token}/approve`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: seenBody(),
+      });
       const againHtml = await again.text();
       assert.equal(again.status, 409);
       assert.equal(againHtml, firstHtml);
 
-      const opposite = await fetch(`${server.url}/q/${token}/decline`, { method: "POST" });
+      const opposite = await fetch(`${server.url}/q/${token}/decline`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: seenBody(),
+      });
       const oppositeHtml = await opposite.text();
       assert.equal(opposite.status, 409);
       assert.equal(oppositeHtml, firstHtml);

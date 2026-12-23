@@ -1,8 +1,8 @@
-import { Router, Request, Response } from "express";
+import { Router, Request, Response, type RequestHandler } from "express";
 import { authenticateToken } from "../middleware/auth.js";
 import { logRequestFailure } from "../log/logger.js";
-import { query } from "../db/connection.js";
-import { applyCatalogArchivePatch } from "../catalog/archive.js";
+import { isUuid } from "../uuid.js";
+import { applyCatalogArchivePatch, type ArchiveQueryFn } from "../catalog/archive.js";
 import { LIST_ACTIVE_CATALOG_SQL } from "../catalog/list.js";
 import {
   insertCatalogItem,
@@ -20,7 +20,18 @@ import type {
   UpdateCatalogItemBody,
 } from "../types/catalog.js";
 
-export const router = Router();
+const defaultQuery: ArchiveQueryFn = async (text, params) => {
+  const { query } = await import("../db/connection.js");
+  return query(text, params);
+};
+
+export function createCatalogRouter(deps: {
+  queryFn?: ArchiveQueryFn;
+  authenticate?: RequestHandler;
+} = {}): Router {
+  const router = Router();
+  const queryFn = deps.queryFn ?? defaultQuery;
+  const authenticate = deps.authenticate ?? authenticateToken;
 
 type CatalogRow = {
   id: string;
@@ -47,10 +58,10 @@ function rowToResponse(row: CatalogRow): CatalogItemResponse {
 }
 
 // GET / — list active items
-router.get("/", authenticateToken, async (req: Request, res: Response): Promise<void> => {
+router.get("/", authenticate, async (req: Request, res: Response): Promise<void> => {
   try {
     const contractorId = req.contractor!.contractorId;
-    const result = await query(LIST_ACTIVE_CATALOG_SQL, [contractorId]);
+    const result = await queryFn(LIST_ACTIVE_CATALOG_SQL, [contractorId]);
     const items = (result.rows as CatalogRow[]).map(rowToResponse);
     res.json({ items });
   } catch (err) {
@@ -60,7 +71,7 @@ router.get("/", authenticateToken, async (req: Request, res: Response): Promise<
 });
 
 // POST / — create item
-router.post("/", authenticateToken, async (req: Request, res: Response): Promise<void> => {
+router.post("/", authenticate, async (req: Request, res: Response): Promise<void> => {
   try {
     const contractorId = req.contractor!.contractorId;
     const body = req.body as CreateCatalogItemBody;
@@ -103,7 +114,7 @@ router.post("/", authenticateToken, async (req: Request, res: Response): Promise
       tradeCategory: body.tradeCategory,
     };
     if (parsedKey.clientKey) {
-      const outcome = await insertCatalogItemIdempotent(query, contractorId, {
+      const outcome = await insertCatalogItemIdempotent(queryFn, contractorId, {
         ...fields,
         clientKey: parsedKey.clientKey,
       });
@@ -112,7 +123,7 @@ router.post("/", authenticateToken, async (req: Request, res: Response): Promise
       return;
     }
 
-    const row = await insertCatalogItem(query, contractorId, fields);
+    const row = await insertCatalogItem(queryFn, contractorId, fields);
     const item = rowToResponse(row as CatalogRow);
     res.status(201).json({ item });
   } catch (err) {
@@ -122,10 +133,14 @@ router.post("/", authenticateToken, async (req: Request, res: Response): Promise
 });
 
 // PUT /:id — update item
-router.put("/:id", authenticateToken, async (req: Request, res: Response): Promise<void> => {
+router.put("/:id", authenticate, async (req: Request, res: Response): Promise<void> => {
   try {
     const contractorId = req.contractor!.contractorId;
     const { id } = req.params as { id: string };
+    if (!isUuid(id)) {
+      res.status(404).json({ error: "Item not found" });
+      return;
+    }
     const body = req.body as UpdateCatalogItemBody;
 
     const validated: UpdateCatalogItemBody = {};
@@ -171,7 +186,7 @@ router.put("/:id", authenticateToken, async (req: Request, res: Response): Promi
     params.push(contractorId);
     const contractorParam = params.length;
 
-    const result = await query(
+    const result = await queryFn(
       `UPDATE catalog_items
        SET ${setClauses.join(", ")}
        WHERE id = $${idParam} AND contractor_id = $${contractorParam}
@@ -193,11 +208,11 @@ router.put("/:id", authenticateToken, async (req: Request, res: Response): Promi
 });
 
 // PATCH /:id/archive — soft-delete or undo-unarchive (`{ archived: false }`)
-router.patch("/:id/archive", authenticateToken, async (req: Request, res: Response): Promise<void> => {
+router.patch("/:id/archive", authenticate, async (req: Request, res: Response): Promise<void> => {
   try {
     const contractorId = req.contractor!.contractorId;
     const { id } = req.params as { id: string };
-    const outcome = await applyCatalogArchivePatch(query, {
+    const outcome = await applyCatalogArchivePatch(queryFn, {
       itemId: id,
       contractorId,
       body: req.body,
@@ -208,3 +223,8 @@ router.patch("/:id/archive", authenticateToken, async (req: Request, res: Respon
     res.status(500).json({ error: "Internal server error" });
   }
 });
+
+  return router;
+}
+
+export const router = createCatalogRouter();

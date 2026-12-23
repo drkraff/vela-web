@@ -1,5 +1,9 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import express from "express";
+import { createCatalogRouter } from "../routes/catalog.js";
 import {
   applyCatalogArchivePatch,
   catalogArchiveUpdateSql,
@@ -206,5 +210,65 @@ describe("applyCatalogArchivePatch", () => {
       { itemId: ITEM_ID, contractorId: OTHER_CONTRACTOR_ID, body: { archived: true } },
     );
     assert.deepEqual(outcome, { status: 404, json: { error: "Item not found" } });
+  });
+
+  it("returns 404 without querying for a non-UUID item id", async () => {
+    let queried = false;
+    const outcome = await applyCatalogArchivePatch(
+      async () => {
+        queried = true;
+        return { rows: [] };
+      },
+      { itemId: "not-a-uuid", contractorId: CONTRACTOR_ID, body: { archived: "false" } },
+    );
+    assert.equal(queried, false);
+    assert.deepEqual(outcome, { status: 404, json: { error: "Item not found" } });
+  });
+
+  it("returns 404 over HTTP for non-UUID ids on PUT /catalog/:id and PATCH /catalog/:id/archive", async () => {
+    let queries = 0;
+    const app = express();
+    app.use(express.json());
+    app.use(
+      "/catalog",
+      createCatalogRouter({
+        authenticate: (req, _res, next) => {
+          req.contractor = { contractorId: CONTRACTOR_ID, email: null, phone: null };
+          next();
+        },
+        queryFn: async () => {
+          queries += 1;
+          return { rows: [] };
+        },
+      }),
+    );
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => {
+      server.listen(0, "127.0.0.1", resolve);
+    });
+    try {
+      const { port } = server.address() as AddressInfo;
+      const base = `http://127.0.0.1:${port}/catalog/not-a-uuid`;
+      const put = await fetch(base, {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ name: "Pipe" }),
+      });
+      assert.equal(put.status, 404);
+      assert.deepEqual(await put.json(), { error: "Item not found" });
+
+      const patch = await fetch(`${base}/archive`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ archived: true }),
+      });
+      assert.equal(patch.status, 404);
+      assert.deepEqual(await patch.json(), { error: "Item not found" });
+      assert.equal(queries, 0);
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        server.close((err) => (err ? reject(err) : resolve()));
+      });
+    }
   });
 });

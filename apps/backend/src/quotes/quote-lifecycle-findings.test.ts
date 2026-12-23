@@ -196,6 +196,27 @@ describe("open approval page", () => {
       const seen = approvalSeenMoney(payload);
       assert.equal(page.status, 200);
       assert.equal(html.includes(`name="seen" value="${escapeHtml(seen)}"`), true);
+      const missingApprove = await fetch(`${base}/approve`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: "",
+      });
+      assert.equal(missingApprove.status, 409);
+      assert.equal(status, "draft_local");
+      const missingDecline = await fetch(`${base}/decline`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: "",
+      });
+      assert.equal(missingDecline.status, 409);
+      assert.equal(status, "draft_local");
+      const repeatedSeen = await fetch(`${base}/approve`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams([["seen", seen], ["seen", seen]]),
+      });
+      assert.equal(repeatedSeen.status, 409);
+      assert.equal(status, "draft_local");
       const stale = await fetch(`${base}/approve`, {
         method: "POST",
         headers: { "content-type": "application/x-www-form-urlencoded" },
