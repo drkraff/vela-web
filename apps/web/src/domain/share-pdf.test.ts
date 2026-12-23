@@ -1,11 +1,11 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   buildCustomerQuotePdf,
   buildCustomerQuotePdfDoc,
   buildPdfFilename,
   computeQuoteReference,
 } from "./share";
-import { DEFAULT_PDF_SETTINGS, type PdfSettings } from "./pdf-settings";
+import { DEFAULT_PDF_SETTINGS, PDF_SETTINGS_KEY, type PdfSettings } from "./pdf-settings";
 import { containsHebrew, reorderBidiLine } from "./pdf-hebrew";
 import type { ContractorProfile, Quote, QuoteLineItem } from "../types/models";
 
@@ -291,6 +291,57 @@ describe("quote PDF v1 generation", () => {
     expect(result.filename).toBe("משפחת-לוי.pdf");
     expect(buildPdfFilename({ customerName: "!!!", jobTitle: null })).toBe("vela-quote.pdf");
     expect(computeQuoteReference({ serverId: null, localId: "ab-cd-1234" })).toBe("Q-ABCD12");
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("reads saved PDF branding only for the matching contractor id", async () => {
+    const storage = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (k: string) => storage.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        storage.set(k, v);
+      },
+      removeItem: (k: string) => {
+        storage.delete(k);
+      },
+    });
+
+    storage.set(
+      `${PDF_SETTINGS_KEY}:${usContractor.id}`,
+      JSON.stringify({
+        ...DEFAULT_PDF_SETTINGS,
+        businessName: "Contractor A Custom Brand",
+        licenseOrTaxId: "LIC-A-999",
+      }),
+    );
+
+    const quote = makeQuote();
+    const forA = await buildCustomerQuotePdfDoc(quote, usContractor, null);
+    expect(forA.renderedText.join("\n")).toContain("Contractor A Custom Brand");
+    expect(forA.renderedText.join("\n")).toContain("LIC-A-999");
+
+    const otherContractor: ContractorProfile = {
+      ...usContractor,
+      id: "c-other",
+      displayName: "Other Plumbing",
+    };
+    const forB = await buildCustomerQuotePdfDoc(quote, otherContractor, null);
+    expect(forB.renderedText.join("\n")).not.toContain("Contractor A Custom Brand");
+    expect(forB.renderedText.join("\n")).not.toContain("LIC-A-999");
+
+    const demoContractor: ContractorProfile = {
+      ...usContractor,
+      id: "demo-contractor",
+      displayName: "Vela Demo Plumbing",
+    };
+    const forDemo = await buildCustomerQuotePdfDoc(quote, demoContractor, null);
+    expect(forDemo.renderedText.join("\n")).not.toContain("Contractor A Custom Brand");
+
+    const forSignedOut = await buildCustomerQuotePdfDoc(quote, null, null);
+    expect(forSignedOut.renderedText.join("\n")).not.toContain("Contractor A Custom Brand");
   });
 
   it("handles Hebrew detection and bidi reordering safely", () => {

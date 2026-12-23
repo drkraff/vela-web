@@ -10,7 +10,9 @@ import {
 } from "../api/client";
 import { getStarterCatalogForTrade } from "../data/starter-catalog";
 import { clearAllLocalData, velaDb } from "../db/vela-db";
+import { clearLegacyPdfSettings } from "../domain/pdf-settings";
 import { buildDuplicateDraft, isFrozenStatus, quoteTotalCents } from "../domain/quote-logic";
+import { clearDraftCheckpoint } from "../domain/recovery";
 import type {
   CatalogItem,
   ContractorProfile,
@@ -585,6 +587,8 @@ export const useVelaStore = create<VelaState>((set, get) => {
         isEmail ? { email: trimmed, password } : { phone: trimmed, password },
       );
       await clearAllLocalData();
+      clearDraftCheckpoint();
+      clearLegacyPdfSettings();
       setStoredTokens(res.accessToken, res.refreshToken);
       const profile: ContractorProfile = {
         ...res.contractor,
@@ -607,6 +611,8 @@ export const useVelaStore = create<VelaState>((set, get) => {
         displayName: displayName?.trim() || undefined,
       });
       await clearAllLocalData();
+      clearDraftCheckpoint();
+      clearLegacyPdfSettings();
       setStoredTokens(res.accessToken, res.refreshToken);
       const profile: ContractorProfile = {
         ...res.contractor,
@@ -621,6 +627,8 @@ export const useVelaStore = create<VelaState>((set, get) => {
 
     enterDemoMode: async () => {
       await clearAllLocalData();
+      clearDraftCheckpoint();
+      clearLegacyPdfSettings();
       clearStoredTokens();
       const seed = buildDemoSeedData();
       await velaDb.kv.put({ key: DEMO_KEY, value: "1" });
@@ -639,6 +647,8 @@ export const useVelaStore = create<VelaState>((set, get) => {
       }
       clearStoredTokens();
       await clearAllLocalData();
+      clearDraftCheckpoint();
+      clearLegacyPdfSettings();
       set({
         authenticated: false,
         demoMode: false,

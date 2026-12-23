@@ -3,13 +3,36 @@ import {
   DEFAULT_PDF_SETTINGS,
   PDF_SETTINGS_KEY,
   buildPdfFooterText,
+  clearLegacyPdfSettings,
   hexToRgb,
   isValidLogoDataUrl,
   normalizePdfSettings,
+  pdfSettingsKeyForContractor,
   readPdfSettings,
   resetPdfSettings,
   savePdfSettings,
+  type PdfSettings,
 } from "./pdf-settings";
+
+function makeBranding(overrides: Partial<PdfSettings> = {}): PdfSettings {
+  return {
+    theme: "dark",
+    accentColor: "#2563eb",
+    businessName: "Acme Electric",
+    contactLine: "(555) 010-2200 · Lic #99",
+    licenseOrTaxId: "CA Lic #123456",
+    taxStatusLabel: "Osek Patur — VAT exempt",
+    paymentMethods: "Zelle, Check, Card",
+    termsNote: "1-year workmanship warranty. Change orders priced before work.",
+    footerText: "Net 15 upon completion",
+    validityDays: 14,
+    logoDataUrl: "data:image/png;base64,iVBORw0KGgo=",
+    showApprovalLink: false,
+    showSignatureBlock: false,
+    showQrCode: false,
+    ...overrides,
+  };
+}
 
 describe("pdf-settings", () => {
   const storage = new Map<string, string>();
@@ -32,30 +55,16 @@ describe("pdf-settings", () => {
   });
 
   it("returns defaults when nothing is saved or JSON is corrupt", () => {
-    expect(readPdfSettings()).toEqual(DEFAULT_PDF_SETTINGS);
-    storage.set(PDF_SETTINGS_KEY, "{not-json");
-    expect(readPdfSettings()).toEqual(DEFAULT_PDF_SETTINGS);
+    expect(readPdfSettings("contractor-a")).toEqual(DEFAULT_PDF_SETTINGS);
+    storage.set(pdfSettingsKeyForContractor("contractor-a")!, "{not-json");
+    expect(readPdfSettings("contractor-a")).toEqual(DEFAULT_PDF_SETTINGS);
   });
 
-  it("saves, normalizes, reads, and resets settings cleanly", () => {
-    savePdfSettings({
-      theme: "dark",
-      accentColor: "#2563eb",
-      businessName: "Acme Electric",
-      contactLine: "(555) 010-2200 · Lic #99",
-      licenseOrTaxId: "CA Lic #123456",
-      taxStatusLabel: "Osek Patur — VAT exempt",
-      paymentMethods: "Zelle, Check, Card",
-      termsNote: "1-year workmanship warranty. Change orders priced before work.",
-      footerText: "Net 15 upon completion",
-      validityDays: 14,
-      logoDataUrl: "data:image/png;base64,iVBORw0KGgo=",
-      showApprovalLink: false,
-      showSignatureBlock: false,
-      showQrCode: false,
-    });
+  it("saves, normalizes, reads, and resets settings scoped by contractor id", () => {
+    savePdfSettings(makeBranding(), "contractor-a");
 
-    expect(readPdfSettings()).toEqual({
+    expect(storage.has(PDF_SETTINGS_KEY)).toBe(false);
+    expect(readPdfSettings("contractor-a")).toEqual({
       theme: "dark",
       accentColor: "#2563EB",
       businessName: "Acme Electric",
@@ -72,8 +81,63 @@ describe("pdf-settings", () => {
       showQrCode: false,
     });
 
-    resetPdfSettings();
-    expect(readPdfSettings()).toEqual(DEFAULT_PDF_SETTINGS);
+    resetPdfSettings("contractor-a");
+    expect(readPdfSettings("contractor-a")).toEqual(DEFAULT_PDF_SETTINGS);
+  });
+
+  it("isolates branding between contractors and demo mode", () => {
+    const brandingA = makeBranding({ businessName: "Alpha Plumbing" });
+    savePdfSettings(brandingA, "contractor-a");
+
+    expect(readPdfSettings("contractor-b")).toEqual(DEFAULT_PDF_SETTINGS);
+    expect(readPdfSettings("demo-contractor")).toEqual(DEFAULT_PDF_SETTINGS);
+    expect(readPdfSettings("contractor-a").businessName).toBe("Alpha Plumbing");
+
+    const brandingB = makeBranding({ businessName: "Beta HVAC" });
+    savePdfSettings(brandingB, "contractor-b");
+    resetPdfSettings("contractor-b");
+
+    expect(readPdfSettings("contractor-b")).toEqual(DEFAULT_PDF_SETTINGS);
+    expect(readPdfSettings("contractor-a").businessName).toBe("Alpha Plumbing");
+  });
+
+  it("returns defaults and refuses unscoped writes or resets when signed out", () => {
+    savePdfSettings(makeBranding({ businessName: "Alpha Plumbing" }), "contractor-a");
+
+    expect(readPdfSettings(null)).toEqual(DEFAULT_PDF_SETTINGS);
+    expect(readPdfSettings(undefined)).toEqual(DEFAULT_PDF_SETTINGS);
+    expect(readPdfSettings("   ")).toEqual(DEFAULT_PDF_SETTINGS);
+
+    savePdfSettings(makeBranding({ businessName: "Ghost Co" }), null);
+    expect(storage.has(PDF_SETTINGS_KEY)).toBe(false);
+    expect(storage.size).toBe(1);
+
+    resetPdfSettings(null);
+    expect(readPdfSettings("contractor-a").businessName).toBe("Alpha Plumbing");
+  });
+
+  it("drops the legacy unscoped key without attributing it to any contractor", () => {
+    storage.set(PDF_SETTINGS_KEY, JSON.stringify(makeBranding({ businessName: "Legacy Co" })));
+
+    expect(readPdfSettings("contractor-a")).toEqual(DEFAULT_PDF_SETTINGS);
+    expect(storage.has(PDF_SETTINGS_KEY)).toBe(false);
+    expect(storage.has("vela_pdf_settings_v1:contractor-a")).toBe(false);
+
+    storage.set(PDF_SETTINGS_KEY, JSON.stringify(makeBranding({ businessName: "Legacy Co" })));
+    clearLegacyPdfSettings();
+    expect(storage.has(PDF_SETTINGS_KEY)).toBe(false);
+    expect(readPdfSettings("demo-contractor")).toEqual(DEFAULT_PDF_SETTINGS);
+  });
+
+  it("builds a scoped key only for non-empty contractor ids", () => {
+    expect(pdfSettingsKeyForContractor("abc-123")).toBe("vela_pdf_settings_v1:abc-123");
+    expect(pdfSettingsKeyForContractor(" demo-contractor ")).toBe(
+      "vela_pdf_settings_v1:demo-contractor",
+    );
+    expect(pdfSettingsKeyForContractor("")).toBeNull();
+    expect(pdfSettingsKeyForContractor("   ")).toBeNull();
+    expect(pdfSettingsKeyForContractor(null)).toBeNull();
+    expect(pdfSettingsKeyForContractor(undefined)).toBeNull();
   });
 
   it("sanitizes invalid accent colors, validity, toggles, long strings, and logo URLs", () => {
