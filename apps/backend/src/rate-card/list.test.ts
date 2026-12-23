@@ -413,7 +413,7 @@ describe("deleteRateCardEntry", () => {
     assert.deepEqual(calls[0]?.params, [ENTRY_ID, CONTRACTOR_ID]);
   });
 
-  it("returns 404 for another contractor or missing id, 400 for junk ids", async () => {
+  it("returns 404 for another contractor, missing id, or junk ids", async () => {
     const { queryFn } = mockListDb([entryRow()]);
     const other = await deleteRateCardEntry(queryFn, {
       contractorId: OTHER_CONTRACTOR_ID,
@@ -436,6 +436,6 @@ describe("deleteRateCardEntry", () => {
       { contractorId: CONTRACTOR_ID, id: "not-a-uuid" },
     );
     assert.equal(queried, false);
-    assert.equal(junk.status, 400);
+    assert.deepEqual(junk, { status: 404, json: { error: "Rate card entry not found" } });
   });
 });

@@ -5,6 +5,7 @@ import {
 } from "../catalog/units.js";
 import type { RateCardListResponse } from "../types/rate-card.js";
 import { normalizeRateCardName } from "./normalize.js";
+import { isUuid } from "../uuid.js";
 import {
   RATE_CARD_COLUMNS,
   rateCardRowToResponse,
@@ -30,9 +31,6 @@ export const DELETE_RATE_CARD_SQL = `DELETE FROM rate_card_entries
        WHERE id = $1 AND contractor_id = $2
        RETURNING id`;
 
-const UUID_RE =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
 export type { RateCardListResponse };
 
 export type RateCardListOutcome =
@@ -40,7 +38,6 @@ export type RateCardListOutcome =
   | { status: 200; json: RateCardListResponse };
 
 export type RateCardDeleteOutcome =
-  | { status: 400; json: { error: string } }
   | { status: 404; json: { error: string } }
   | { status: 200; json: { deleted: true } };
 
@@ -250,8 +247,8 @@ export async function deleteRateCardEntry(
   queryFn: RateCardQueryFn,
   args: { contractorId: string; id: string },
 ): Promise<RateCardDeleteOutcome> {
-  if (!UUID_RE.test(args.id)) {
-    return { status: 400, json: { error: "id must be a UUID" } };
+  if (!isUuid(args.id)) {
+    return { status: 404, json: { error: "Rate card entry not found" } };
   }
 
   const result = await queryFn(DELETE_RATE_CARD_SQL, [args.id, args.contractorId]);

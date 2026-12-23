@@ -41,6 +41,7 @@ import {
   type RateCardQueryFn,
 } from "../rate-card/upsert.js";
 import { insertCatalogItemIdempotent } from "../catalog/create.js";
+import { approvalSeenMoney } from "../quotes/customer-payload.js";
 
 if (!process.env["JWT_ACCESS_SECRET"] || process.env["JWT_ACCESS_SECRET"].length < 32) {
   process.env["JWT_ACCESS_SECRET"] = "integration-test-jwt-secret-32-chars-min";
@@ -368,6 +369,7 @@ describe("postgres integration", { concurrency: false }, () => {
       const approve = withTransaction((tx) => approvalHttpResult({
         token: open.token,
         action: "approve",
+        seen: approvalSeenMoney(SNAPSHOT_PAYLOAD),
         queryFn: wrap(tx),
         now: new Date(),
       }));
@@ -377,6 +379,7 @@ describe("postgres integration", { concurrency: false }, () => {
       const decline = withTransaction((tx) => approvalHttpResult({
         token: open.token,
         action: "decline",
+        seen: approvalSeenMoney(SNAPSHOT_PAYLOAD),
         queryFn: tx,
         now: new Date(),
       }));
@@ -513,9 +516,16 @@ describe("postgres integration", { concurrency: false }, () => {
     assert.match(current.html, /₪999\.99/);
     assert.equal(current.html.includes("This quote was updated"), false);
 
+    const refreshedSeen = current.html.match(/name="seen" value="([^"]*)"/)?.[1]
+      ?.replace(/&quot;/g, '"')
+      .replace(/&lt;/g, "<")
+      .replace(/&gt;/g, ">")
+      .replace(/&amp;/g, "&");
+    assert.ok(refreshedSeen);
     const approved = await withTransaction((tx) => approvalHttpResult({
       token,
       action: "approve",
+      seen: refreshedSeen,
       queryFn: tx,
       now,
     }));
@@ -584,9 +594,18 @@ describe("postgres integration", { concurrency: false }, () => {
     app.use("/q", approvalRouter);
     const server = await listen(app);
     try {
+      const seen = approvalSeenMoney(SNAPSHOT_PAYLOAD);
       const [approveRes, declineRes] = await Promise.all([
-        fetch(`${server.url}/q/${open.token}/approve`, { method: "POST" }),
-        fetch(`${server.url}/q/${open.token}/decline`, { method: "POST" }),
+        fetch(`${server.url}/q/${open.token}/approve`, {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({ seen }),
+        }),
+        fetch(`${server.url}/q/${open.token}/decline`, {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({ seen }),
+        }),
       ]);
       const approveHtml = await approveRes.text();
       const declineHtml = await declineRes.text();

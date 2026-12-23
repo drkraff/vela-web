@@ -820,7 +820,7 @@ export async function decideApproval(
   if (current.kind !== "open") {
     return flagAlreadyDecided(current);
   }
-  if (seen !== undefined && !seenMatchesIssuedSnapshot(row.payload, seen)) {
+  if (typeof seen !== "string" || !seenMatchesIssuedSnapshot(row.payload, seen)) {
     return { kind: "updated" };
   }
   const sql = action === "approve" ? MARK_QUOTE_APPROVED_SQL : MARK_QUOTE_DECLINED_SQL;
