@@ -30,8 +30,10 @@ const app = express();
 const PORT = process.env["PORT"] ? parseInt(process.env["PORT"], 10) : 3000;
 
 app.use(requestIdMiddleware);
-applyApiHardening(app);
-applyCors(app, process.env["CORS_ORIGIN"]);
+applyApiHardening(app, process.env["NODE_ENV"]);
+applyCors(app, process.env["CORS_ORIGIN"], process.env["NODE_ENV"], (msg) => {
+  log("warn", { msg });
+});
 app.use(jsonBodyParser);
 
 // Auth routes
