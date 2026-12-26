@@ -27,10 +27,11 @@ import {
 import type { SmsSender } from "./sms-sender.js";
 import { parseCountryCode, parseVatPercent } from "../money/currency.js";
 import { isFrozenQuoteStatus } from "./statuses.js";
+import { quoteSendError } from "./send-readiness.js";
 
 export const SEND_PHONE_INVALID_ERROR =
   "customer phone must be 20 characters or fewer and include 7 to 15 digits";
-export const SEND_EMPTY_QUOTE_ERROR = "Add at least one item before sending";
+export { SEND_EMPTY_QUOTE_ERROR } from "./send-readiness.js";
 export const QUOTE_NOT_SENDABLE_ERROR = "Quote cannot be sent in its current status";
 export const SNAPSHOT_EXISTS_ERROR = "Quote snapshot already exists";
 export const QUOTE_NOT_FOUND_ERROR = "Quote not found";
@@ -242,9 +243,8 @@ export async function sendQuoteForApproval(
     vatPercent: parseVatPercent(brandRow.vat_percent) ?? undefined,
     countryCode: parseCountryCode(brandRow.country_code),
   });
-  if (payload.lineItems.length === 0) {
-    return { status: 400, json: { error: SEND_EMPTY_QUOTE_ERROR } };
-  }
+  const error = quoteSendError(payload.lineItems);
+  if (error) return { status: 400, json: { error } };
 
   const body = asBodyObject(args.body);
   const phone = resolveSendPhone(

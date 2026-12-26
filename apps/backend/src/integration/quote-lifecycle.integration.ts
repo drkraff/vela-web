@@ -132,6 +132,54 @@ describe("quote lifecycle guard", { concurrency: false }, () => {
     await pool.end();
   });
 
+  it("saves a partial draft but blocks sharing and sent status until both valves are priced", async () => {
+    const contractorId = await insertContractor();
+    const server = await listen(quotesApp());
+    const headers = { authorization: bearer(contractorId), "content-type": "application/json" };
+    const work = { name: "Installation", quantity: 1, unitPriceCents: 83000, unit: "job" };
+    const valves = { name: "Valves", quantity: 2, unitPriceCents: null, unit: "each" };
+    const priced = [work, { ...valves, unitPriceCents: 3500 }];
+    try {
+      const created = await fetch(`${server.url}/quotes`, {
+        method: "POST", headers,
+        body: JSON.stringify({ clientKey: randomUUID(), status: "draft_local", totalCents: 0 }),
+      });
+      assert.equal(created.status, 201);
+      const { quote } = await created.json() as QuoteBody;
+      const url = `${server.url}/quotes/${quote.id}`;
+      const put = (body: object) => fetch(url, { method: "PUT", headers, body: JSON.stringify(body) });
+      const send = (linkOnly: boolean) => fetch(`${url}/send`, {
+        method: "POST", headers, body: JSON.stringify({ linkOnly }),
+      });
+      const read = async () => (await (await fetch(url, { headers })).json()) as QuoteBody;
+
+      assert.equal((await put({ lineItems: [work, valves] })).status, 200);
+      assert.equal((await send(true)).status, 400);
+      assert.equal((await send(false)).status, 400);
+      assert.equal((await put({ status: "sent" })).status, 400);
+      const draft = await read();
+      assert.equal(draft.quote.totalCents, 83000);
+      assert.equal(draft.quote.sentAt, null);
+      assert.equal(draft.quote.status, "draft_local");
+
+      assert.equal((await put({ lineItems: priced })).status, 200);
+      assert.equal((await put({ status: "sent", lineItems: [work, valves] })).status, 400);
+      assert.equal((await read()).quote.totalCents, 90000);
+      assert.equal((await send(true)).status, 201);
+      assert.equal((await put({ lineItems: [work, valves] })).status, 200);
+      assert.equal((await send(true)).status, 400);
+      assert.equal((await put({ status: "sent" })).status, 400);
+      assert.equal((await put({ status: "sent", lineItems: priced })).status, 200);
+      assert.equal((await put({ lineItems: [work, valves] })).status, 409);
+      const frozen = await read();
+      assert.equal(frozen.quote.totalCents, 90000);
+      assert.equal(frozen.quote.status, "sent");
+      assert.equal(frozen.lineItems.find((line) => line.name === "Valves")?.unitPriceCents, 3500);
+    } finally {
+      await server.close();
+    }
+  });
+
   it("creates, edits, sends, and duplicates a sent quote into a new draft", async () => {
     const contractorId = await insertContractor();
     const app = quotesApp();

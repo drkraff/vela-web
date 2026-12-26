@@ -1143,10 +1143,84 @@ describe("applyQuotePut", () => {
     assert.equal(calls.some((c) => c.sql.startsWith("UPDATE quotes")), false);
   });
 
+  function storedLine(overrides: Partial<QuoteLineItemRow> = {}): QuoteLineItemRow {
+    return {
+      ...existingLine(),
+      id: "22222222-2222-4222-8222-222222222222",
+      quote_id: QUOTE_ID,
+      created_at: new Date("2026-09-01T12:01:00.000Z"),
+      quantity: 2,
+      unit_price_cents: 1500,
+      ...overrides,
+    };
+  }
+
+  it("rejects empty and alternate-only sends before writing a status or replacing lines", async () => {
+    const alt = storedLine({ option_role: "alt", option_group_id: CATALOG_ID });
+    for (const existingLines of [[], [alt]]) {
+      const db = mockDb({ existingLines });
+      const outcome = await applyQuotePut(db.queryFn, {
+        quoteId: QUOTE_ID, contractorId: CONTRACTOR_ID, body: { status: "sent" },
+      });
+      assert.equal(outcome.status, 400);
+      if (outcome.status === 400) assert.match(outcome.json.error, /at least one item/i);
+      assert.ok(db.calls.every(({ sql }) => sql.startsWith("SELECT")));
+    }
+  });
+
+  it("checks stored prices when marking sent with or without a matching subtotal", async () => {
+    for (const body of [{ status: "sent" }, { status: "sent", totalCents: 83000 }]) {
+      const db = mockDb({
+        quote: quoteRow({ total_cents: 83000 }),
+        existingLines: [
+          storedLine({ name: "Work", quantity: 1, unit_price_cents: 83000 }),
+          storedLine({ name: "Valves", unit_price_cents: 0 }),
+        ],
+      });
+      const outcome = await applyQuotePut(db.queryFn, { quoteId: QUOTE_ID, contractorId: CONTRACTOR_ID, body });
+      assert.equal(outcome.status, 400);
+      if (outcome.status === 400) assert.match(outcome.json.error, /positive price/i);
+      assert.ok(db.calls.every(({ sql }) => sql.startsWith("SELECT")));
+    }
+  });
+
+  it("allows incomplete draft saves but requires priced replacements to mark sent", async () => {
+    const work = { name: "Work", quantity: 1, unitPriceCents: 83000 };
+    const valves = { name: "Valves", quantity: 2, unitPriceCents: null };
+    const alt = { name: "Alternate valves", quantity: 2, unitPriceCents: 0 };
+    const existingLines = [
+      storedLine({ name: valves.name, option_group_id: CATALOG_ID, option_role: "base" }),
+      storedLine({ name: alt.name, option_group_id: CATALOG_ID, option_role: "alt" }),
+    ];
+    const args = { quoteId: QUOTE_ID, contractorId: CONTRACTOR_ID };
+    const lineItems = [work, valves, alt];
+    const draft = await applyQuotePut(mockDb({ existingLines }).queryFn, { ...args, body: { lineItems } });
+    assert.equal(draft.status, 200);
+    for (const replacement of [[], lineItems, [work, { ...valves, unitPriceCents: 0 }, alt]]) {
+      const db = mockDb({ existingLines });
+      const blocked = await applyQuotePut(db.queryFn, {
+        ...args, body: { status: "sent", totalCents: 90000, lineItems: replacement },
+      });
+      assert.equal(blocked.status, 400);
+      assert.ok(db.calls.every(({ sql }) => sql.startsWith("SELECT")));
+    }
+
+    const priced = await applyQuotePut(mockDb({ existingLines }).queryFn, {
+      ...args,
+      body: { status: "sent", lineItems: [work, { ...valves, unitPriceCents: 3500 }, alt] },
+    });
+    assert.equal(priced.status, 200);
+    if (priced.status === 200) {
+      assert.equal(priced.json.quote.status, "sent");
+      assert.equal(priced.json.quote.totalCents, 90000);
+    }
+  });
+
   it("marks a draft sent without requiring or inventing customerPhone", async () => {
     for (const status of ["draft_local", "draft_queued", "ai_failed"]) {
       const { queryFn, calls } = mockDb({
         quote: quoteRow({ status, customer_phone: null, sent_at: null }),
+        existingLines: [storedLine()],
       });
       const outcome = await applyQuotePut(queryFn, {
         quoteId: QUOTE_ID,

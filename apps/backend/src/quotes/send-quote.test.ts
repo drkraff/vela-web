@@ -183,9 +183,50 @@ function senderSpy(): { sender: SmsSender; messages: Array<{ toPhone: string; ap
 }
 
 describe("sendQuoteForApproval", () => {
+  for (const linkOnly of [true, false]) {
+    it(`blocks ${linkOnly ? "link creation" : "sending"} until both valves are priced`, async () => {
+      const db = createDb({
+        quote: quoteRow({ total_cents: 83000 }),
+        lines: [
+          lineRow({ name: "Work", unit_price_cents: 83000 }),
+          lineRow({ name: "Valves", quantity: 2, unit_price_cents: 0, option_role: "base", option_group_id: ROOM_ID }),
+          lineRow({ name: "Other valves", unit_price_cents: 0, option_role: "alt", option_group_id: ROOM_ID }),
+        ],
+      });
+      const sms = senderSpy();
+      const args = {
+        quoteId: QUOTE_ID,
+        contractorId: CONTRACTOR_ID,
+        body: { linkOnly },
+        sender: sms.sender,
+        now: NOW,
+        publicBaseUrl: "https://quotes.example",
+        ttlMs: 1000,
+      };
+      const blocked = await sendQuoteForApproval(db.queryFn, args);
+      assert.equal(blocked.status, 400);
+      if (blocked.status === 400) assert.match(blocked.json.error, /positive price/i);
+      assert.ok(db.calls.every(({ sql }) => sql.startsWith("SELECT")));
+      assert.equal(db.snapshot(), null);
+      assert.equal(db.tokenHash(), null);
+      assert.equal(db.quote().status, "draft_local");
+      assert.equal(sms.messages.length, 0);
+
+      db.lines[1]!.unit_price_cents = 3500;
+      db.quote().total_cents = 90000;
+      const priced = await sendQuoteForApproval(db.queryFn, args);
+      assert.equal(priced.status, 201);
+      const payload = JSON.parse(String(db.snapshot()?.payload));
+      assert.equal(payload.totalCents, 90000);
+      assert.equal(payload.lineItems.length, 2);
+      assert.equal(payload.lineItems[1].unitPriceCents, 3500);
+      assert.equal(sms.messages.length, linkOnly ? 0 : 1);
+    });
+  }
+
   it("writes one snapshot and token, returns the dry-run URL, and does not store the raw token", async () => {
     const db = createDb({
-      quote: quoteRow(),
+      quote: quoteRow({ total_cents: 35000 }),
       lines: [
         lineRow(),
         lineRow({
@@ -198,9 +239,9 @@ describe("sendQuoteForApproval", () => {
         lineRow({
           id: "66666666-6666-4666-8666-666666666666",
           name: "Quartz countertop",
-          unit_price_cents: 0,
+          unit_price_cents: 10000,
           room_id: null,
-          price_source: "unknown",
+          price_source: "known",
         }),
       ],
     });
@@ -231,12 +272,12 @@ describe("sendQuoteForApproval", () => {
     assert.notEqual(db.tokenHash(), rawToken);
 
     const payload = JSON.parse(String(db.snapshot()?.payload));
-    assert.equal(payload.totalCents, 25000);
+    assert.equal(payload.totalCents, 35000);
     assert.equal(payload.lineItems[0].name, "Faucet");
     assert.equal(payload.lineItems[0].unitPriceCents, 25000);
     assert.equal(payload.lineItems[0].roomName, "Kitchen");
     assert.equal(payload.lineItems[1].name, "Quartz countertop");
-    assert.equal(payload.lineItems[1].unitPriceCents, null);
+    assert.equal(payload.lineItems[1].unitPriceCents, 10000);
     const json = JSON.stringify(payload);
     assert.equal(json.includes("Keep the tub"), false);
     assert.equal(json.includes(SECRET_JOB), false);
@@ -437,6 +478,15 @@ describe("sendQuoteForApproval", () => {
     if (first.status !== 201) return;
     assert.equal(first.json.approvalUrl, `https://quotes.example/q/${rawToken}`);
     const issuedHash = db.tokenHash();
+    const issuedPayload = db.snapshot()?.payload;
+    const beforeRefresh = db.calls.length;
+    db.lines[0]!.unit_price_cents = 0;
+    db.quote().total_cents = 0;
+    const blocked = await sendQuoteForApproval(db.queryFn, args);
+    assert.equal(blocked.status, 400);
+    assert.ok(db.calls.slice(beforeRefresh).every(({ sql }) => sql.startsWith("SELECT")));
+    assert.equal(db.snapshot()?.payload, issuedPayload);
+    assert.equal(db.tokenHash(), issuedHash);
 
     db.lines[0]!.name = "Edited faucet";
     db.lines[0]!.unit_price_cents = 18000;

@@ -50,6 +50,7 @@ import {
   type QuoteRoom,
 } from "./rooms.js";
 import { isUuid } from "./photos.js";
+import { quoteSendError } from "./send-readiness.js";
 import {
   coerceStoredQuantity,
   isStorableHours,
@@ -918,30 +919,32 @@ export async function applyQuotePut(
   let resolvedLines: ResolvedLineItem[] | undefined;
   let totalCents = parsed.totalCents;
 
-  if (parsed.lineItems !== undefined) {
+  if (parsed.lineItems !== undefined || parsed.totalCents !== undefined || parsed.status === "sent") {
     const existingResult = await queryFn(SELECT_LINE_ITEMS_SQL, [args.quoteId]);
-    resolvedLines = resolveReplacementLineItems(
-      parsed.lineItems,
-      existingResult.rows as QuoteLineItemRow[],
-    );
-    totalCents = totalCentsFromLineItems(resolvedLines);
-  } else if (parsed.totalCents !== undefined) {
-    const existingResult = await queryFn(SELECT_LINE_ITEMS_SQL, [args.quoteId]);
-    const fromLines = totalCentsFromLineItems(
-      (existingResult.rows as QuoteLineItemRow[]).map((row) => ({
-        quantity: coerceStoredQuantity(row.quantity),
-        unitPriceCents: row.unit_price_cents,
-        optionRole: row.option_role,
-        optionGroupId: row.option_group_id,
-      })),
-    );
-    if (parsed.totalCents !== fromLines) {
-      return {
-        status: 400,
-        json: { error: "totalCents does not match the line items" },
-      };
+    const existing = existingResult.rows as QuoteLineItemRow[];
+    if (parsed.lineItems !== undefined) {
+      resolvedLines = resolveReplacementLineItems(parsed.lineItems, existing);
     }
-    totalCents = fromLines;
+    const effectiveLines = resolvedLines ?? existing.map((row) => ({
+      quantity: coerceStoredQuantity(row.quantity),
+      unitPriceCents: row.unit_price_cents,
+      optionRole: row.option_role,
+      optionGroupId: row.option_group_id,
+    }));
+    if (parsed.status === "sent") {
+      const error = quoteSendError(effectiveLines);
+      if (error) return { status: 400, json: { error } };
+    }
+    if (resolvedLines !== undefined || parsed.totalCents !== undefined) {
+      const fromLines = totalCentsFromLineItems(effectiveLines);
+      if (resolvedLines === undefined && parsed.totalCents !== fromLines) {
+        return {
+          status: 400,
+          json: { error: "totalCents does not match the line items" },
+        };
+      }
+      totalCents = fromLines;
+    }
   }
 
   if (totalCents !== undefined && !isStorableNonNegativeCents(totalCents)) {
