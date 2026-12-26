@@ -71,6 +71,6 @@ describe("production start chains migrate before listen", () => {
     ) as { scripts: Record<string, string> };
 
     assert.equal(pkg.scripts["start"], "npm run start --workspace=apps/backend");
-    assert.equal(pkg.scripts["build"], "npm run build --workspace=apps/backend");
+    assert.equal(pkg.scripts["build"], "npm run build --workspace=apps/web && npm run build --workspace=apps/backend");
   });
 });

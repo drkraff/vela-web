@@ -11,8 +11,8 @@
     "build": "tsc && node scripts/copy-migrations.js",
     "start": "node dist/db/migrate.js && node dist/index.js",
     "migrate": "tsx src/db/migrate.ts",
-    "test": "node --import tsx --test 'src/**/*.test.ts'",
-    "test:integration": "node --import tsx --test --test-concurrency=1 'src/integration/**/*.integration.ts'",
+    "test": "node --import tsx --test \"src/**/*.test.ts\"",
+    "test:integration": "node --import tsx --test --test-concurrency=1 \"src/integration/**/*.integration.ts\"",
     "typecheck": "tsc --noEmit",
     "voice:score": "tsx src/voice/voice-score-main.ts"
   },

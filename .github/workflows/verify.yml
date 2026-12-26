@@ -1,0 +1,50 @@
+name: Verify Vela
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck:web
+      - run: npm run typecheck:backend
+      - run: npm run test:web
+      - name: Backend tests including nested suites
+        run: |
+          npm run test:backend | tee "$RUNNER_TEMP/backend.tap"
+          grep -Eq '^# tests [1-9][0-9]*$' "$RUNNER_TEMP/backend.tap"
+          grep -Fq 'nested backend tests' "$RUNNER_TEMP/backend.tap"
+      - name: Isolated Postgres integration tests
+        if: success() || failure()
+        run: |
+          pg_virtualenv -v 16 bash -eu -c '
+            export DATABASE_URL="postgresql://postgres@127.0.0.1:$PGPORT/postgres"
+            npm run test:integration --workspace=apps/backend
+          ' | tee "$RUNNER_TEMP/integration.tap"
+          grep -Eq '^# tests [1-9][0-9]*$' "$RUNNER_TEMP/integration.tap"
+          grep -Fq 'nested integration tests' "$RUNNER_TEMP/integration.tap"
+      - run: npm run build
+        if: success() || failure()
