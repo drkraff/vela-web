@@ -398,7 +398,7 @@ interface VelaState {
   seedCatalog: (trade: string) => Promise<void>;
 
   hydrateFromServer: () => Promise<void>;
-  processSyncQueue: () => Promise<void>;
+  processSyncQueue: (scope?: "voice") => Promise<void>;
   retrySyncItem: (id: number) => Promise<void>;
 
   createManualQuote: () => Promise<Quote>;
@@ -422,7 +422,7 @@ interface VelaState {
     durationSec: number,
   ) => Promise<Quote>;
   retryVoiceUpload: (quoteLocalId: string) => Promise<void>;
-  pollVoiceJob: (quoteLocalId: string) => Promise<"processing" | "complete" | "failed">;
+  pollVoiceJob: (quoteLocalId: string, signal?: AbortSignal) => Promise<"processing" | "complete" | "failed" | "retry" | "inactive">;
   attachLocalPhoto: (
     quoteLocalId: string,
     file: File,
@@ -444,7 +444,12 @@ interface VelaState {
 }
 
 let syncSingleFlight: Promise<void> | null = null;
+let syncingVoiceOnly = false;
 let networkListenersBound = false;
+
+function invalidRecording(error: unknown) {
+  return error instanceof ApiError && [400, 413, 415, 422].includes(error.status);
+}
 
 function shareKey(quote: Quote) {
   return JSON.stringify([quote.localId, toCustomerQuotePayload({ ...quote, status: "draft_local" }, null)]);
@@ -512,14 +517,35 @@ function toPutBody(quote: Quote) {
 }
 
 export const useVelaStore = create<VelaState>((set, get) => {
-  async function reloadFromDb() {
-    const [quotes, catalog, rateCard, syncQueue] = await Promise.all([
-      velaDb.quotes.orderBy("createdAt").reverse().toArray(),
-      velaDb.catalog.toArray(),
-      velaDb.rateCard.toArray(),
-      velaDb.syncQueue.toArray(),
-    ]);
-    set({ quotes, catalog, rateCard, syncQueue });
+  let voiceSession = new AbortController();
+  let snapshot = 0;
+
+  function currentVoiceSession() {
+    const session = voiceSession;
+    const owner = get().contractor?.id;
+    return () => !session.signal.aborted && get().authenticated && !get().demoMode &&
+      Boolean(owner) && owner === get().contractor?.id;
+  }
+
+  async function voiceOwnerMatches() {
+    const profile = await velaDb.kv.get(PROFILE_KEY);
+    return !!profile && JSON.parse(profile.value)?.id === get().contractor?.id;
+  }
+
+  async function reloadFromDb(voice?: () => boolean) {
+    const version = ++snapshot;
+    async function read() {
+      if (voice && !await voiceOwnerMatches()) return;
+      const [quotes, catalog, rateCard, syncQueue] = await Promise.all([
+        velaDb.quotes.orderBy("createdAt").reverse().toArray(),
+        velaDb.catalog.toArray(),
+        velaDb.rateCard.toArray(),
+        velaDb.syncQueue.toArray(),
+      ]);
+      return { quotes, catalog, rateCard, syncQueue };
+    }
+    const data = voice ? await velaDb.transaction("r", velaDb.tables, read) : await read();
+    if (data && version === snapshot && (!voice || voice())) set(data);
   }
 
   async function persistProfile(profile: ContractorProfile | null) {
@@ -552,7 +578,12 @@ export const useVelaStore = create<VelaState>((set, get) => {
         return;
       }
     }
-    await velaDb.syncQueue.add({
+    await addSyncItem(entityType, entityLocalId, payload);
+    await reloadFromDb();
+  }
+
+  function addSyncItem(entityType: SyncQueueItem["entityType"], entityLocalId: string, payload: unknown) {
+    return velaDb.syncQueue.add({
       entityType,
       entityLocalId,
       payloadJson: JSON.stringify(payload),
@@ -562,7 +593,6 @@ export const useVelaStore = create<VelaState>((set, get) => {
       lastError: null,
       createdAt: Date.now(),
     });
-    await reloadFromDb();
   }
 
   return {
@@ -676,12 +706,15 @@ export const useVelaStore = create<VelaState>((set, get) => {
     },
 
     logout: async () => {
+      voiceSession.abort();
       const { refreshToken } = getStoredTokens();
       if (!get().demoMode) {
         await api.logout(refreshToken);
       }
       clearStoredTokens();
       await clearAllLocalData();
+      snapshot++;
+      voiceSession = new AbortController();
       set({
         authenticated: false,
         demoMode: false,
@@ -870,11 +903,17 @@ export const useVelaStore = create<VelaState>((set, get) => {
       }
     },
 
-    processSyncQueue: async () => {
+    processSyncQueue: async (scope) => {
       if (get().demoMode || !navigator.onLine) return;
+      const isCurrent = currentVoiceSession();
+      if (syncingVoiceOnly && !scope) {
+        await syncSingleFlight;
+        if (!isCurrent()) return;
+      }
+      if (scope === "voice" && (!await voiceOwnerMatches() || !isCurrent())) return;
       if (syncSingleFlight) return syncSingleFlight;
-
       let resyncNeeded = false;
+      syncingVoiceOnly = scope === "voice";
       syncSingleFlight = (async () => {
         set({ syncing: true });
         try {
@@ -882,7 +921,7 @@ export const useVelaStore = create<VelaState>((set, get) => {
           const pending = await velaDb.syncQueue
             .where("status")
             .equals("pending")
-            .filter((item) => item.nextRetryAt <= now)
+            .filter((item) => item.nextRetryAt <= now && (!scope || item.entityType === "voice_upload"))
             .sortBy("createdAt");
 
           for (const item of pending) {
@@ -984,21 +1023,47 @@ export const useVelaStore = create<VelaState>((set, get) => {
               } else if (item.entityType === "voice_upload") {
                 const quote = await velaDb.quotes.get(item.entityLocalId);
                 const rec = await velaDb.recordings.get(item.entityLocalId);
-                if (!quote || !rec) {
+                if (!await voiceOwnerMatches() || !isCurrent()) return;
+                if (!quote || !rec || quote.status !== "ai_processing") {
                   await velaDb.syncQueue.delete(item.id);
                   continue;
                 }
-                const uploaded = await api.uploadVoice(rec.blob, rec.mime, {
+                let accepted: { quoteId: string; jobId: string } | undefined;
+                if (quote.serverId && (payload.attempted || item.attempts > 0)) {
+                  const { quote: remote } = await api.getQuote(quote.serverId, voiceSession.signal);
+                  if (remote.id !== quote.serverId || isFrozenStatus(remote.status as Quote["status"])) {
+                    throw new ApiError(409, "Quote changed. Review before retrying.");
+                  }
+                  if (typeof remote.voiceJobId === "string" &&
+                      (remote.voiceJobId !== payload.previousJobId || remote.status !== "ai_failed")) {
+                    accepted = { quoteId: quote.serverId, jobId: remote.voiceJobId };
+                  } else if (remote.status !== "ai_failed") {
+                    throw new Error("Waiting for the upload to finish.");
+                  }
+                }
+                if (quote.serverId && !payload.attempted) {
+                  await velaDb.syncQueue.update(item.id, {
+                    payloadJson: JSON.stringify({ ...payload, attempted: true }),
+                  });
+                }
+                if (!await voiceOwnerMatches() || !isCurrent()) return;
+                if (!await velaDb.syncQueue.get(item.id)) continue;
+                const uploaded = accepted ?? await api.uploadVoice(rec.blob, rec.mime, {
                   quoteServerId: quote.serverId,
                   clientKey: quote.clientKey,
+                }, voiceSession.signal);
+                await velaDb.transaction("rw", [velaDb.quotes, velaDb.syncQueue, velaDb.kv], async () => {
+                  const latest = await velaDb.quotes.get(quote.localId);
+                  if (!await voiceOwnerMatches() || !await velaDb.syncQueue.get(item.id!) || !isCurrent()) return;
+                  if (latest?.status === "ai_processing" && latest.voiceJobId === quote.voiceJobId) {
+                    await velaDb.quotes.update(quote.localId, {
+                      serverId: uploaded.quoteId,
+                      voiceJobId: uploaded.jobId,
+                      updatedAt: new Date().toISOString(),
+                    });
+                  }
+                  await velaDb.syncQueue.delete(item.id!);
                 });
-                await velaDb.quotes.update(quote.localId, {
-                  serverId: uploaded.quoteId,
-                  voiceJobId: uploaded.jobId,
-                  status: "ai_processing",
-                  updatedAt: new Date().toISOString(),
-                });
-                await velaDb.syncQueue.delete(item.id);
               } else if (item.entityType === "photo_upload") {
                 const quote = await velaDb.quotes.get(item.entityLocalId);
                 if (!quote?.serverId) {
@@ -1055,6 +1120,18 @@ export const useVelaStore = create<VelaState>((set, get) => {
                 await velaDb.syncQueue.delete(item.id);
               }
             } catch (err) {
+              if (item.entityType === "voice_upload" && (!await voiceOwnerMatches() || !isCurrent())) return;
+              if (item.entityType === "voice_upload" && invalidRecording(err)) {
+                await velaDb.transaction("rw", [velaDb.quotes, velaDb.syncQueue, velaDb.kv], async () => {
+                  if (!await voiceOwnerMatches() || !await velaDb.syncQueue.get(item.id!) || !isCurrent()) return;
+                  const quote = await velaDb.quotes.get(item.entityLocalId);
+                  if (quote?.status === "ai_processing") {
+                    await velaDb.quotes.update(item.entityLocalId, { status: "ai_failed" });
+                  }
+                  await velaDb.syncQueue.delete(item.id!);
+                });
+                continue;
+              }
               const message = err instanceof Error ? err.message : "Sync failed";
               const isFreezeConflict = err instanceof ApiError && err.status === 409;
               const nextAttempts = item.attempts + 1;
@@ -1074,10 +1151,11 @@ export const useVelaStore = create<VelaState>((set, get) => {
               }
             }
           }
-          await reloadFromDb();
+          await reloadFromDb(scope ? isCurrent : undefined);
         } finally {
-          set({ syncing: false });
+          syncingVoiceOnly = false;
           syncSingleFlight = null;
+          set({ syncing: false });
           if (resyncNeeded && navigator.onLine) {
             void get().processSyncQueue();
           }
@@ -1148,6 +1226,7 @@ export const useVelaStore = create<VelaState>((set, get) => {
     saveQuoteDraft: async (quote, learnPrices) => {
       const next: Quote = {
         ...quote,
+        status: quote.status === "ai_failed" ? "draft_local" : quote.status,
         totalCents: quoteTotalCents(quote.lineItems),
         updatedAt: new Date().toISOString(),
         localDirty: true,
@@ -1316,6 +1395,7 @@ export const useVelaStore = create<VelaState>((set, get) => {
     },
 
     saveVoiceRecordingAndQueue: async (blob, mime, durationSec) => {
+      const isCurrent = currentVoiceSession();
       const now = new Date().toISOString();
       const localId = crypto.randomUUID();
       const quote: Quote = {
@@ -1342,18 +1422,17 @@ export const useVelaStore = create<VelaState>((set, get) => {
         localDirty: true,
       };
 
-      // Save recording to IndexedDB BEFORE attempting upload so audio is never lost!
-      await velaDb.recordings.put({
-        quoteLocalId: localId,
-        blob,
-        mime,
-        durationSec,
-        createdAt: Date.now(),
+      const queuedOffline = !navigator.onLine;
+      const demo = get().demoMode;
+      await velaDb.transaction("rw", [velaDb.recordings, velaDb.quotes, velaDb.syncQueue, velaDb.kv], async () => {
+        if (!demo && (!await voiceOwnerMatches() || !isCurrent())) return;
+        await velaDb.recordings.put({ quoteLocalId: localId, blob, mime, durationSec, createdAt: Date.now() });
+        await velaDb.quotes.put(quote);
+        if (!get().demoMode && queuedOffline) await addSyncItem("voice_upload", localId, {});
       });
-      await velaDb.quotes.put(quote);
-      await reloadFromDb();
+      await reloadFromDb(demo ? undefined : isCurrent);
 
-      if (get().demoMode) {
+      if (demo) {
         // Simulate a realistic 3-second AI build in demo mode
         setTimeout(async () => {
           const roomId = crypto.randomUUID();
@@ -1404,121 +1483,124 @@ export const useVelaStore = create<VelaState>((set, get) => {
         return quote;
       }
 
-      if (navigator.onLine) {
-        try {
-          const uploaded = await api.uploadVoice(blob, mime, {
-            clientKey: quote.clientKey,
-          });
-          const updated: Quote = {
-            ...quote,
-            serverId: uploaded.quoteId,
-            voiceJobId: uploaded.jobId,
-          };
-          await velaDb.quotes.put(updated);
-          await reloadFromDb();
-          return updated;
-        } catch {
-          // Queue offline for automatic retry
-          await enqueueSync("voice_upload", localId, {});
-        }
-      } else {
-        await enqueueSync("voice_upload", localId, {});
+      if (queuedOffline || !await voiceOwnerMatches() || !isCurrent()) return quote;
+      let uploaded;
+      try {
+        uploaded = await api.uploadVoice(blob, mime, { clientKey: quote.clientKey });
+      } catch (error) {
+        await velaDb.transaction("rw", [velaDb.syncQueue, velaDb.quotes, velaDb.kv], async () => {
+          const current = await velaDb.quotes.get(localId);
+          if (!await voiceOwnerMatches() || current?.status !== "ai_processing" || !isCurrent()) return;
+          if (invalidRecording(error)) {
+            await velaDb.quotes.update(localId, { status: "ai_failed" });
+            return;
+          }
+          const id = await addSyncItem("voice_upload", localId, {});
+          await velaDb.syncQueue.update(id, { attempts: 1, nextRetryAt: Date.now() + RETRY_DELAYS_MS[0] });
+        });
+        await reloadFromDb(isCurrent);
+        return quote;
       }
-      return quote;
+      if (!isCurrent()) return quote;
+      const ids = { serverId: uploaded.quoteId, voiceJobId: uploaded.jobId };
+      await velaDb.transaction("rw", [velaDb.quotes, velaDb.kv], async () => {
+        if (await voiceOwnerMatches() && isCurrent()) await velaDb.quotes.update(localId, ids);
+      });
+      await reloadFromDb(isCurrent).catch(() => reloadFromDb(isCurrent));
+      return { ...quote, ...ids };
     },
 
     retryVoiceUpload: async (quoteLocalId) => {
-      const rec = await velaDb.recordings.get(quoteLocalId);
-      const quote = await velaDb.quotes.get(quoteLocalId);
-      if (!rec || !quote) return;
-      await velaDb.quotes.update(quoteLocalId, {
-        status: "ai_processing",
-        failureStage: null,
+      const isCurrent = currentVoiceSession();
+      const queued = await velaDb.transaction("rw", [velaDb.quotes, velaDb.recordings, velaDb.syncQueue, velaDb.kv], async () => {
+        if (!await voiceOwnerMatches()) return false;
+        const quote = await velaDb.quotes.get(quoteLocalId);
+        if (quote?.status !== "ai_failed" || !await velaDb.recordings.get(quoteLocalId)) return false;
+        const pending = await velaDb.syncQueue.where({ entityLocalId: quoteLocalId }).toArray();
+        if (!isCurrent() || pending.some(item => item.entityType === "voice_upload" || item.entityType === "quote_update")) return false;
+        await velaDb.quotes.update(quoteLocalId, {
+          status: "ai_processing", failureStage: null, voiceJobId: null, localDirty: true,
+          updatedAt: new Date().toISOString(),
+        });
+        await addSyncItem("voice_upload", quoteLocalId, { previousJobId: quote.voiceJobId });
+        return true;
       });
-      await reloadFromDb();
-      await enqueueSync("voice_upload", quoteLocalId, {});
-      await get().processSyncQueue();
+      if (!queued) return;
+      await reloadFromDb(isCurrent);
+      if (syncSingleFlight) await syncSingleFlight;
+      if (isCurrent()) await get().processSyncQueue("voice");
     },
 
-    pollVoiceJob: async (quoteLocalId) => {
-      const quote = await velaDb.quotes.get(quoteLocalId);
-      if (!quote) return "failed";
-      if (quote.status === "draft_local") return "complete";
-      if (quote.status === "ai_failed") return "failed";
-      if (get().demoMode) return "processing";
-
-      if (!quote.voiceJobId && !quote.serverId) {
-        // Still queued offline
-        return "processing";
+    pollVoiceJob: async (quoteLocalId, signal) => {
+      const isCurrent = currentVoiceSession();
+      const request = signal && AbortSignal.any
+        ? AbortSignal.any([signal, voiceSession.signal])
+        : signal ?? voiceSession.signal;
+      const active = () => isCurrent() && !request.aborted && get().isOnline;
+      const [quote, sameOwner] = await velaDb.transaction("r", [velaDb.quotes, velaDb.kv], () =>
+        Promise.all([velaDb.quotes.get(quoteLocalId), voiceOwnerMatches()]));
+      if (!sameOwner || !active()) return "inactive";
+      if (quote?.status !== "ai_processing" || !quote.serverId) {
+        await reloadFromDb(isCurrent);
+        return quote?.status === "draft_local" ? "complete" : "failed";
       }
+      const { serverId, voiceJobId } = quote;
 
+      let patch: Partial<Quote>;
       try {
-        if (quote.voiceJobId) {
-          const st = await api.getVoiceStatus(quote.voiceJobId);
-          if (st.status === "failed") {
-            await velaDb.quotes.update(quoteLocalId, {
-              status: "ai_failed",
-              failureStage: st.failureStage ?? "asr",
-            });
-            await reloadFromDb();
-            return "failed";
-          }
-          if (st.status === "complete") {
-            const targetId = st.draftId ?? quote.serverId!;
-            const draft = await api.getVoiceDraft(targetId);
-            const lines: QuoteLineItem[] = draft.lineItems.map((l) => {
-              const cid = crypto.randomUUID();
-              return {
-                id: cid,
-                clientId: cid,
-                name: String(l.name ?? ""),
-                quantity: Number(l.quantity ?? 1),
-                unitPriceCents:
-                  typeof l.unitPriceCents === "number" && l.unitPriceCents > 0
-                    ? l.unitPriceCents
-                    : null,
-                unit: typeof l.unit === "string" ? l.unit : null,
-                confidence: typeof l.confidence === "number" ? l.confidence : null,
-                catalogItemId: typeof l.catalogItemId === "string" ? l.catalogItemId : null,
-                privateNote: null,
-                priceSource: (typeof l.priceSource === "string"
-                  ? l.priceSource
-                  : null) as QuoteLineItem["priceSource"],
-                quantitySource: (typeof l.quantitySource === "string"
-                  ? l.quantitySource
-                  : null) as QuoteLineItem["quantitySource"],
-                optionGroupId: null,
-                optionRole: null,
-                roomId: typeof l.roomId === "string" ? l.roomId : null,
-              };
-            });
-            await velaDb.quotes.update(quoteLocalId, {
-              serverId: targetId,
-              status: "draft_local",
-              totalCents: quoteTotalCents(lines),
-              clientSentence: draft.clientSentence,
-              exclusions: draft.exclusions,
-              rooms: draft.rooms,
-              lineItems: lines,
-              updatedAt: new Date().toISOString(),
-            });
-            // Safe to clear local audio blob once committed
-            await velaDb.recordings.delete(quoteLocalId);
-            await reloadFromDb();
-            return "complete";
-          }
-        } else if (quote.serverId) {
-          const full = await api.getQuote(quote.serverId);
-          const mapped = mapServerQuoteToLocal(full.quote, quote);
-          await velaDb.quotes.put(mapped);
-          await reloadFromDb();
-          if (mapped.status === "draft_local") return "complete";
-          if (mapped.status === "ai_failed") return "failed";
+        const status = voiceJobId ? await api.getVoiceStatus(voiceJobId, request).catch(error => {
+          if (error instanceof ApiError && error.status === 404) return null;
+          throw error;
+        }) : null;
+        if (!active() || status?.status === "processing") return "processing";
+        if (status?.draftId && status.draftId !== serverId) return "retry";
+
+        if (!status) {
+          const { quote: raw } = await api.getQuote(serverId, request);
+          if (raw.id !== serverId || (voiceJobId && raw.voiceJobId !== voiceJobId)) return "retry";
+          if (raw.status !== "draft_local" && raw.status !== "ai_failed") return "retry";
+          if (raw.status === "draft_local" && !Array.isArray(raw.lineItems)) return "retry";
+          const mapped = mapServerQuoteToLocal(raw, quote);
+          patch = {
+            status: mapped.status, failureStage: mapped.failureStage, voiceJobId: mapped.voiceJobId,
+            totalCents: mapped.totalCents, lineItems: mapped.lineItems, rooms: mapped.rooms,
+            clientSentence: mapped.clientSentence, exclusions: mapped.exclusions,
+            serverRevision: mapped.serverRevision, updatedAt: mapped.updatedAt,
+          };
+        } else if (status.status === "failed") {
+          patch = { status: "ai_failed", failureStage: status.failureStage ?? "asr" };
+        } else {
+          const draft = await api.getVoiceDraft(serverId, request);
+          if (draft.quoteId !== serverId || !Array.isArray(draft.lineItems)) return "retry";
+          const { lineItems, rooms } = mapServerQuoteToLocal({ ...draft, id: serverId });
+          patch = {
+            status: "draft_local", failureStage: null,
+            totalCents: quoteTotalCents(lineItems), lineItems, rooms,
+            clientSentence: draft.clientSentence, exclusions: draft.exclusions,
+            updatedAt: new Date().toISOString(),
+          };
         }
       } catch {
-        // Keep polling gracefully on transient network hiccups
+        return "retry";
       }
-      return "processing";
+
+      const saved = await velaDb.transaction("rw", [velaDb.quotes, velaDb.recordings, velaDb.syncQueue, velaDb.kv], async () => {
+        if (!await voiceOwnerMatches()) return false;
+        const latest = await velaDb.quotes.get(quoteLocalId);
+        const pending = await velaDb.syncQueue.where({ entityLocalId: quoteLocalId }).toArray();
+        if (!active() || latest?.status !== "ai_processing" ||
+            latest.serverId !== serverId || latest.voiceJobId !== voiceJobId ||
+            latest.updatedAt !== quote.updatedAt || latest.needsReviewConflict ||
+            pending.some(item => item.entityType === "voice_upload" || item.entityType === "quote_update" || item.entityType === "quote_delete")) {
+          return false;
+        }
+        await velaDb.quotes.update(quoteLocalId, patch);
+        if (patch.status === "draft_local") await velaDb.recordings.delete(quoteLocalId);
+        return true;
+      });
+      if (isCurrent()) await reloadFromDb(isCurrent);
+      if (!saved) return "retry";
+      return patch.status === "draft_local" ? "complete" : "failed";
     },
 
     attachLocalPhoto: async (quoteLocalId, file, scope) => {

@@ -3,6 +3,7 @@ import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 import { AuthScreen } from "./screens/AuthScreen";
 import { QuotesScreen } from "./screens/QuotesScreen";
 import { useVelaStore } from "./store/use-vela-store";
+import { startVoicePolling } from "./store/voice-polling";
 
 const BuildingQuoteScreen = lazy(() =>
   import("./screens/BuildingQuoteScreen").then((m) => ({ default: m.BuildingQuoteScreen })),
@@ -67,6 +68,7 @@ export function App() {
   useEffect(() => {
     void boot();
   }, [boot]);
+  useEffect(startVoicePolling, []);
 
   if (!booted) {
     return (

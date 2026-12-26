@@ -60,6 +60,7 @@ export function VoiceRecordScreen() {
 
   useEffect(() => {
     let active = true;
+    cancelledRef.current = false;
 
     async function startRecording() {
       try {
@@ -67,7 +68,7 @@ export function VoiceRecordScreen() {
           throw new Error("Microphone recording requires HTTPS on your phone browser.");
         }
         const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        if (!active) {
+        if (!active || cancelledRef.current) {
           stream.getTracks().forEach((t) => t.stop());
           return;
         }
@@ -80,17 +81,19 @@ export function VoiceRecordScreen() {
         chunksRef.current = [];
 
         recorder.ondataavailable = (ev) => {
-          if (ev.data.size > 0) chunksRef.current.push(ev.data);
+          if (active && ev.data.size > 0) chunksRef.current.push(ev.data);
         };
 
         recorder.onstop = async () => {
+          if (!active || cancelledRef.current) return;
           cleanupAudio();
-          if (cancelledRef.current) return;
           setState("saving");
           const actualMime = recorder.mimeType || mimeRef.current || "audio/webm";
           const blob = new Blob(chunksRef.current, { type: actualMime });
           const quote = await saveVoiceRecordingAndQueue(blob, actualMime, secondsRef.current);
-          navigate(`/building/${quote.localId}`, { replace: true });
+          if (active && !cancelledRef.current) {
+            navigate(`/building/${quote.localId}`, { replace: true });
+          }
         };
 
         // Live waveform visualizer
@@ -166,14 +169,19 @@ export function VoiceRecordScreen() {
   }, [navigate, saveVoiceRecordingAndQueue]);
 
   function handleStop() {
-    cancelledRef.current = false;
     if (recorderRef.current && recorderRef.current.state !== "inactive") {
+      setState("saving");
       recorderRef.current.stop();
     } else if (demoMode) {
       // Allow finishing a simulated recording in demo mode even without a hardware mic
       const dummy = new Blob(["demo"], { type: "audio/webm" });
+      setState("saving");
       void saveVoiceRecordingAndQueue(dummy, "audio/webm", Math.max(5, secondsRef.current)).then(
-        (quote) => navigate(`/building/${quote.localId}`, { replace: true }),
+        (quote) => {
+          if (!cancelledRef.current) {
+            navigate(`/building/${quote.localId}`, { replace: true });
+          }
+        },
       );
     }
   }

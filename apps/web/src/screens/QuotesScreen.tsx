@@ -127,7 +127,7 @@ export function QuotesScreen() {
   }
 
   function openQuote(q: Quote) {
-    if (q.status === "ai_processing") {
+    if (q.status === "ai_processing" || q.status === "ai_failed") {
       navigate(`/building/${q.localId}`);
       return;
     }
