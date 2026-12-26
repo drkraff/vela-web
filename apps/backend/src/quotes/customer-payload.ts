@@ -8,6 +8,7 @@
  * are a different object (design #9) and must never be copied here.
  */
 
+import { createHash } from "node:crypto";
 import {
   DEFAULT_CURRENCY,
   parseCountryCode,
@@ -17,6 +18,8 @@ import {
   type CurrencyCode,
 } from "../money/currency.js";
 import { normalizeClientSentence } from "./client-sentence.js";
+import { lineAmountCents } from "./option-groups.js";
+import { vatCents } from "../money/vat.js";
 import {
   normalizeCustomerName,
   normalizeExclusions,
@@ -33,6 +36,7 @@ export type CustomerLineItemPayload = {
 };
 
 export type CustomerQuotePayload = {
+  rounding?: "half-up";
   customerPhone: string | null;
   customerName: string | null;
   jobTitle?: string | null;
@@ -48,6 +52,7 @@ export type CustomerQuotePayload = {
 };
 
 const CUSTOMER_QUOTE_KEYS = [
+  "rounding",
   "customerPhone",
   "customerName",
   "jobTitle",
@@ -101,6 +106,7 @@ export type CustomerQuoteSource = {
 export function toCustomerQuotePayload(source: CustomerQuoteSource): CustomerQuotePayload {
   const countryCode = parseCountryCode(source.countryCode);
   return {
+    rounding: "half-up",
     customerPhone: source.customerPhone,
     customerName: normalizeCustomerName(source.customerName),
     jobTitle: normalizeJobTitle(source.jobTitle),
@@ -133,41 +139,41 @@ export function customerLinePayloadKeys(): readonly string[] {
   return CUSTOMER_LINE_KEYS;
 }
 
-/**
- * Lines and the stored total only. A private note or client sentence does
- * not count. Used to see if a draft edit made the issued snapshot stale.
- */
+type ApprovalVersion = Pick<CustomerQuotePayload, "totalCents" | "lineItems"> & Partial<CustomerQuotePayload>;
+
 export function customerQuoteMoneyChanged(
-  issued: Pick<CustomerQuotePayload, "totalCents" | "lineItems">,
-  current: Pick<CustomerQuotePayload, "totalCents" | "lineItems">,
+  issued: ApprovalVersion,
+  current: ApprovalVersion,
 ): boolean {
-  if (issued.totalCents !== current.totalCents) return true;
-  if (issued.lineItems.length !== current.lineItems.length) return true;
-  for (let index = 0; index < issued.lineItems.length; index += 1) {
-    const left = issued.lineItems[index]!;
-    const right = current.lineItems[index]!;
-    if (left.name !== right.name) return true;
-    if (left.quantity !== right.quantity) return true;
-    if (left.unitPriceCents !== right.unitPriceCents) return true;
-    if ((left.unit ?? null) !== (right.unit ?? null)) return true;
-    if ((left.roomName ?? null) !== (right.roomName ?? null)) return true;
-  }
-  return false;
+  return approvalSeenMoney(issued) !== approvalSeenMoney(current);
 }
 
-export function approvalSeenMoney(
-  payload: Pick<CustomerQuotePayload, "totalCents" | "lineItems">,
-): string {
-  return JSON.stringify({
+export function approvalSeenMoney(payload: ApprovalVersion): string {
+  const rate = payload.vatPercent ?? 0;
+  const roundingChangesDisplayedCents = payload.rounding === "half-up" && (
+    payload.lineItems.some(line => lineAmountCents(line) !== Math.round(line.quantity * (line.unitPriceCents ?? 0))) ||
+    vatCents(payload.totalCents, rate) !== Math.round(payload.totalCents * rate / 100)
+  );
+  const version = JSON.stringify({
+    rounding: roundingChangesDisplayedCents ? payload.rounding : undefined,
+    customerPhone: payload.customerPhone?.trim() || null,
+    customerName: payload.customerName?.trim() || null,
+    jobTitle: payload.jobTitle?.trim() || null,
+    clientSentence: payload.clientSentence?.trim() || null,
+    exclusions: payload.exclusions?.trim() || null,
+    currencyCode: payload.currencyCode ?? "USD",
+    countryCode: payload.countryCode ?? null,
+    vatPercent: payload.vatPercent ?? null,
     totalCents: payload.totalCents,
     lineItems: payload.lineItems.map((line) => ({
       name: line.name,
       quantity: line.quantity,
       unitPriceCents: line.unitPriceCents,
-      unit: line.unit ?? null,
-      roomName: line.roomName ?? null,
+      unit: line.unit?.trim() || null,
+      roomName: line.roomName?.trim() || null,
     })),
   });
+  return createHash("sha256").update(version).digest("hex");
 }
 
 const PRIVATE_NOTE_KEY_RE = /private[_]?note|internal[_]?note/i;

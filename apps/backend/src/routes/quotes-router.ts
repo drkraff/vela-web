@@ -7,6 +7,8 @@ import { quoteLifecycleConflict } from "../quotes/lifecycle-error.js";
 import { applyQuotePut, parseQuotePutBody } from "../quotes/quote-write.js";
 import { createQuote } from "../quotes/create-quote.js";
 import { sendQuoteForApproval } from "../quotes/send-quote.js";
+import { parseSnapshotPayload } from "../quotes/approval-page.js";
+import { isFrozenQuoteStatus } from "../quotes/statuses.js";
 import { resolveQuoteApprovalTtlMs, resolvePublicBaseUrl } from "../quotes/approval-token.js";
 import { resolveSmsSender } from "../quotes/sms-sender.js";
 import { applyQuoteArchivePatch, applyQuoteDelete } from "../quotes/archive.js";
@@ -23,7 +25,7 @@ import { photoFeatureGate } from "../env/optional-features.js";
 import { createSendLimiter } from "../quotes/send-limiter.js";
 import {
   LINE_ITEM_COLUMNS,
-  QUOTE_COLUMNS,
+  QUOTE_READ_COLUMNS,
   lineItemRowToResponse,
   listQuotesSql,
   nestLineItems,
@@ -45,6 +47,14 @@ export type QuotesRouterDeps = {
   getFromR2?: (key: string) => Promise<Buffer>;
   sendLimiter?: RequestHandler;
 };
+
+function quoteForRead(row: QuoteRow) {
+  const quote = quoteRowToResponse(row);
+  if (!isFrozenQuoteStatus(row.status)) return quote;
+  const currency = (row.issued_payload as { currencyCode?: unknown } | null)?.currencyCode;
+  const customerQuote = currency === "USD" || currency === "ILS" ? parseSnapshotPayload(row.issued_payload) : null;
+  return { ...quote, customerQuote };
+}
 
 function rejectUnlessUuid(res: Response, id: string, error: string): boolean {
   if (isUuid(id)) {
@@ -127,7 +137,7 @@ export function createQuotesRouter(deps: QuotesRouterDeps): Router {
       }
 
       const quotes = nestPhotos(
-        nestLineItems(quoteRows.map(quoteRowToResponse), lineItemRows),
+        nestLineItems(quoteRows.map(quoteForRead), lineItemRows),
         attachmentRows,
       );
       res.json({ quotes });
@@ -159,7 +169,7 @@ export function createQuotesRouter(deps: QuotesRouterDeps): Router {
       }
 
       const quoteResult = await runQuery(
-        `SELECT ${QUOTE_COLUMNS}
+        `SELECT ${QUOTE_READ_COLUMNS}
          FROM quotes
          WHERE id = $1 AND contractor_id = $2`,
         [id, contractorId],
@@ -181,7 +191,7 @@ export function createQuotesRouter(deps: QuotesRouterDeps): Router {
         attachmentsForQuoteIds(contractorId, [id]),
       ]);
 
-      const quote = quoteRowToResponse(quoteResult.rows[0] as QuoteRow);
+      const quote = quoteForRead(quoteResult.rows[0] as QuoteRow);
       const lineItems = (lineItemsResult.rows as QuoteLineItemRow[]).map(lineItemRowToResponse);
       const photos = nestPhotos(
         [quote],

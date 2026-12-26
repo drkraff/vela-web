@@ -1,8 +1,4 @@
-/**
- * Authenticated send: write the snapshot and approval token once, then
- * hand the link to an SmsSender. The default sender only logs.
- */
-
+import { isDeepStrictEqual } from "node:util";
 import {
   LINE_ITEM_COLUMNS,
   QUOTE_COLUMNS,
@@ -14,8 +10,9 @@ import {
   buildApprovalUrl,
   generateApprovalToken,
   hashApprovalToken,
+  isApprovalTokenShape,
 } from "./approval-token.js";
-import { customerQuoteMoneyChanged } from "./customer-payload.js";
+import { customerQuoteMoneyChanged, type CustomerQuotePayload } from "./customer-payload.js";
 import { parseSnapshotPayload } from "./approval-page.js";
 import {
   SELECT_SNAPSHOT_FOR_QUOTE_SQL,
@@ -27,12 +24,14 @@ import {
 import type { SmsSender } from "./sms-sender.js";
 import { parseCountryCode, parseVatPercent } from "../money/currency.js";
 import { isFrozenQuoteStatus } from "./statuses.js";
+import { quoteSendError, validSnapshotTotals } from "./send-readiness.js";
 
 export const SEND_PHONE_INVALID_ERROR =
   "customer phone must be 20 characters or fewer and include 7 to 15 digits";
-export const SEND_EMPTY_QUOTE_ERROR = "Add at least one item before sending";
+export { SEND_EMPTY_QUOTE_ERROR } from "./send-readiness.js";
 export const QUOTE_NOT_SENDABLE_ERROR = "Quote cannot be sent in its current status";
 export const SNAPSHOT_EXISTS_ERROR = "Quote snapshot already exists";
+const REVIEW_CHANGED_ERROR = "Quote changed. Review it again before sharing.";
 export const QUOTE_NOT_FOUND_ERROR = "Quote not found";
 
 /** Drafts, AI-failed recovery, and share-marked sent (no snapshot yet). */
@@ -70,15 +69,15 @@ export const INSERT_APPROVAL_TOKEN_SQL = `INSERT INTO quote_approval_tokens (
   ) VALUES ($1, $2, $3, $4)
   RETURNING expires_at`;
 
-/** Same token. Only the expiry is read so a draft refresh can return it. */
-export const SELECT_QUOTE_APPROVAL_TOKEN_SQL = `SELECT expires_at
+export const SELECT_QUOTE_APPROVAL_TOKEN_SQL = `SELECT token_hash, expires_at
   FROM quote_approval_tokens
-  WHERE quote_id = $1`;
+  WHERE quote_id = $1 AND snapshot_id = $2`;
 
-/**
- * Replace the customer payload while the quote is still a pre-send draft.
- * The token row is not touched. Frozen quotes never run this statement.
- */
+export const ROTATE_APPROVAL_TOKEN_SQL = `UPDATE quote_approval_tokens
+  SET token_hash = $3, expires_at = $4
+  WHERE quote_id = $1 AND snapshot_id = $2 AND token_hash <> $3::varchar
+  RETURNING expires_at`;
+
 export const UPDATE_DRAFT_SNAPSHOT_SQL = `UPDATE quote_snapshots
   SET payload = $3::jsonb,
       contractor_display_name = $4,
@@ -107,6 +106,7 @@ export type SendQuoteJson = {
   expiresAt: string;
   sms: { mode: "dry-run" };
   approvalUrl?: string;
+  customerQuote?: CustomerQuotePayload;
 };
 
 export type SendQuoteOutcome =
@@ -169,6 +169,7 @@ export function sendQuoteJson(args: {
   sentAt: Date | null;
   expiresAt: Date;
   approvalUrl?: string;
+  customerQuote?: CustomerQuotePayload;
   smsMode: "dry-run";
 }): SendQuoteJson {
   const json: SendQuoteJson = {
@@ -181,6 +182,7 @@ export function sendQuoteJson(args: {
   if (args.smsMode === "dry-run" && args.approvalUrl) {
     json.approvalUrl = args.approvalUrl;
   }
+  if (args.customerQuote) json.customerQuote = args.customerQuote;
   return json;
 }
 
@@ -191,11 +193,13 @@ function asDate(value: Date | string | null): Date | null {
   return value instanceof Date ? value : new Date(value);
 }
 
-/**
- * Create the snapshot and token, or refresh a draft snapshot when lines or
- * totals changed. A frozen quote is not rewritten and its token is not
- * reissued. The raw token is only returned the first time it is minted.
- */
+function matchesReview(reviewed: unknown, payload: CustomerQuotePayload): boolean {
+  if (isDeepStrictEqual(reviewed, payload)) return true;
+  const legacy = { ...payload };
+  delete legacy.rounding;
+  return isDeepStrictEqual(reviewed, legacy) && !customerQuoteMoneyChanged(legacy, payload);
+}
+
 export async function sendQuoteForApproval(
   queryFn: SnapshotQueryFn,
   args: {
@@ -235,50 +239,82 @@ export async function sendQuoteForApproval(
     country_code?: string | null;
   };
   const brand = normalizeSnapshotBrand(brandRow.display_name, brandRow.trade);
-  const payload = buildQuoteSnapshotPayload({
-    quote,
-    lineItems: lineResult.rows as QuoteLineItemRow[],
-    currencyCode: brandRow.currency_code === "USD" ? "USD" : brandRow.currency_code === "ILS" ? "ILS" : undefined,
-    vatPercent: parseVatPercent(brandRow.vat_percent) ?? undefined,
-    countryCode: parseCountryCode(brandRow.country_code),
-  });
-  if (payload.lineItems.length === 0) {
-    return { status: 400, json: { error: SEND_EMPTY_QUOTE_ERROR } };
-  }
-
   const body = asBodyObject(args.body);
   const phone = resolveSendPhone(
-    Object.prototype.hasOwnProperty.call(body, "customerPhone") ? body.customerPhone : undefined,
+    Object.hasOwn(body, "customerPhone") ? body.customerPhone : undefined,
     quote.customer_phone,
   );
-  if (!phone.ok) {
-    return { status: 400, json: { error: phone.error } };
-  }
+  if (!phone.ok) return { status: 400, json: { error: phone.error } };
   const linkOnly = linkOnlyRequested(body);
+  const reviewed = Object.hasOwn(body, "reviewed");
+  const rate = parseVatPercent(brandRow.vat_percent);
+  if (brandRow.vat_percent != null && rate == null) {
+    return { status: 400, json: { error: "Review the tax rate in Settings before sharing." } };
+  }
+  const payload = buildQuoteSnapshotPayload({
+    quote: { ...quote, customer_phone: phone.phone ?? quote.customer_phone },
+    lineItems: lineResult.rows as QuoteLineItemRow[],
+    currencyCode: brandRow.currency_code === "USD" ? "USD" : brandRow.currency_code === "ILS" ? "ILS" : undefined,
+    vatPercent: rate,
+    countryCode: parseCountryCode(brandRow.country_code),
+  });
+  if ((linkOnly && (phone.phone !== quote.customer_phone ||
+      (body.customerPhone === null && quote.customer_phone !== null))) ||
+      (reviewed && !matchesReview(body.reviewed, payload))) {
+    return { status: 409, json: { error: REVIEW_CHANGED_ERROR } };
+  }
+  const error = quoteSendError(payload.lineItems);
+  if (error) return { status: 400, json: { error } };
+  if (!isFrozenQuoteStatus(quote.status) && !validSnapshotTotals(payload)) {
+    return { status: 409, json: { error: "Review the totals and save the draft again before sharing." } };
+  }
   const sentAtOnQuote = asDate(quote.sent_at);
 
   const existingSnapshot = await queryFn(SELECT_SNAPSHOT_FOR_QUOTE_SQL, [args.quoteId]);
   if (existingSnapshot.rows.length > 0) {
-    const existing = existingSnapshot.rows[0] as { id: string; payload: unknown };
+    const existing = existingSnapshot.rows[0] as {
+      id: string;
+      payload: unknown;
+      contractor_display_name: string | null;
+      contractor_trade: string | null;
+    };
     const issued = parseSnapshotPayload(existing.payload);
-    const changed = issued == null || customerQuoteMoneyChanged(issued, payload);
-    if (!linkOnly || isFrozenQuoteStatus(quote.status) || !changed) {
+    const issuedBrand = normalizeSnapshotBrand(existing.contractor_display_name, existing.contractor_trade);
+    const changed = issued == null || customerQuoteMoneyChanged(issued, payload)
+      || issuedBrand.displayName !== brand.displayName || issuedBrand.trade !== brand.trade;
+    if (!linkOnly || isFrozenQuoteStatus(quote.status) || (!changed && !reviewed)) {
       return { status: 409, json: { error: SNAPSHOT_EXISTS_ERROR } };
     }
-    const updated = await queryFn(UPDATE_DRAFT_SNAPSHOT_SQL, [
-      existing.id,
-      args.quoteId,
-      JSON.stringify(payload),
-      brand.displayName,
-      brand.trade,
-    ]);
-    if (updated.rows.length === 0) {
-      throw new Error(SNAPSHOT_EXISTS_ERROR);
+    if (!reviewed) {
+      return { status: 400, json: { error: "Reload Vela and review the revised quote before sharing." } };
     }
-    const tokenRow = await queryFn(SELECT_QUOTE_APPROVAL_TOKEN_SQL, [args.quoteId]);
-    const expiresAt = asDate(
-      (tokenRow.rows[0] as { expires_at?: Date | string | null } | undefined)?.expires_at ?? null,
-    ) ?? approvalExpiresAt(args.now, args.ttlMs);
+    if (changed || issued?.rounding !== payload.rounding) {
+      const updated = await queryFn(UPDATE_DRAFT_SNAPSHOT_SQL, [
+        existing.id, args.quoteId, JSON.stringify(payload), brand.displayName, brand.trade,
+      ]);
+      if (!updated.rows.length) throw new Error(SNAPSHOT_EXISTS_ERROR);
+    }
+    const key = [args.quoteId, existing.id];
+    const tokenRow = await queryFn(SELECT_QUOTE_APPROVAL_TOKEN_SQL, key);
+    const stored = tokenRow.rows[0] as { token_hash: string; expires_at: Date | string } | undefined;
+    const expires = asDate(stored?.expires_at ?? null);
+    const known = body.knownToken;
+    let rawToken: string;
+    let expiresAt: Date;
+    if (!changed && stored && expires && expires > args.now &&
+        typeof known === "string" && isApprovalTokenShape(known) &&
+        hashApprovalToken(known) === stored.token_hash) {
+      rawToken = known;
+      expiresAt = expires;
+    } else {
+      rawToken = (args.generateToken ?? generateApprovalToken)();
+      expiresAt = approvalExpiresAt(args.now, args.ttlMs);
+      const issuedToken = await queryFn(
+        stored ? ROTATE_APPROVAL_TOKEN_SQL : INSERT_APPROVAL_TOKEN_SQL,
+        [...key, hashApprovalToken(rawToken), expiresAt],
+      );
+      if (!issuedToken.rows.length) throw new Error("Approval link could not be refreshed");
+    }
     return {
       status: 200,
       json: sendQuoteJson({
@@ -286,11 +322,16 @@ export async function sendQuoteForApproval(
         status: quote.status,
         sentAt: sentAtOnQuote,
         expiresAt,
+        approvalUrl: buildApprovalUrl(args.publicBaseUrl, rawToken),
+        customerQuote: payload,
         smsMode: "dry-run",
       }),
     };
   }
 
+  if (isFrozenQuoteStatus(quote.status)) {
+    return { status: 409, json: { error: "Original quote unavailable. Duplicate it to prepare a new version." } };
+  }
   const saved = await insertQuoteSnapshotOnce(queryFn, {
     quoteId: args.quoteId,
     contractorId: args.contractorId,
@@ -353,6 +394,7 @@ export async function sendQuoteForApproval(
       sentAt,
       expiresAt,
       approvalUrl,
+      customerQuote: linkOnly ? payload : undefined,
       smsMode: "dry-run",
     }),
   };

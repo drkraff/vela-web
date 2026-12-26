@@ -3,6 +3,7 @@ import {
   isStorableNonNegativeCents,
   isStorableQuantity,
 } from "../quotes/integer-money.js";
+import { lineAmountCents } from "../quotes/option-groups.js";
 import { lookupRateCardEntry, type RateCardQueryFn } from "../rate-card/upsert.js";
 import { canonicalVoiceUnit, rateCardNameLookupKeys } from "../rate-card/voice-match.js";
 import type { BuiltVoiceLine, PriceSource, ValidatedLineItem } from "./voice-validation.js";
@@ -74,6 +75,17 @@ const NON_LABOR_ITEM_WORD_RE =
 
 export function isExactLaborName(name: string): boolean {
   return EXACT_LABOR_NAME_RE.test(name.trim());
+}
+
+export function isSpokenFlatLabor(line: {
+  name?: string;
+  unit?: string | null;
+  quantity?: number;
+  spokenUnitPriceCents?: number | null;
+}): boolean {
+  return line.unit === "job" && line.quantity === 1 && typeof line.name === "string" &&
+    isExactLaborName(line.name) && isPositiveCents(line.spokenUnitPriceCents) &&
+    isStorableNonNegativeCents(line.spokenUnitPriceCents);
 }
 
 export function isUnpricedStandaloneLaborLine(line: {
@@ -295,9 +307,5 @@ export function snapshotUnitPriceCents(unitPriceCents: number | null): number {
 export function totalCentsFromPricedLines(
   lines: Array<{ quantity: number; unitPriceCents: number | null }>,
 ): number {
-  return lines.reduce(
-    (sum, item) =>
-      sum + Math.round(item.quantity * snapshotUnitPriceCents(item.unitPriceCents)),
-    0,
-  );
+  return lines.reduce((sum, item) => sum + lineAmountCents(item), 0);
 }

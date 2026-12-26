@@ -27,7 +27,9 @@ import {
   MARK_QUOTE_APPROVED_SQL,
   MARK_QUOTE_DECLINED_SQL,
   approvalHttpResult,
+  parseSnapshotPayload,
 } from "../quotes/approval-page.js";
+import { approvalSeenMoney } from "../quotes/customer-payload.js";
 import type { SnapshotQueryFn } from "../quotes/quote-snapshot.js";
 import { router as approvalRouter } from "../routes/approval.js";
 import { createQuotesRouter } from "../routes/quotes-router.js";
@@ -368,6 +370,7 @@ describe("postgres integration", { concurrency: false }, () => {
       const approve = withTransaction((tx) => approvalHttpResult({
         token: open.token,
         action: "approve",
+        seen: approvalSeenMoney(parseSnapshotPayload(SNAPSHOT_PAYLOAD)!),
         queryFn: wrap(tx),
         now: new Date(),
       }));
@@ -377,6 +380,7 @@ describe("postgres integration", { concurrency: false }, () => {
       const decline = withTransaction((tx) => approvalHttpResult({
         token: open.token,
         action: "decline",
+        seen: approvalSeenMoney(parseSnapshotPayload(SNAPSHOT_PAYLOAD)!),
         queryFn: tx,
         now: new Date(),
       }));
@@ -485,7 +489,13 @@ describe("postgres integration", { concurrency: false }, () => {
     const refreshed = await withTransaction((tx) => sendQuoteForApproval(tx, {
       quoteId,
       contractorId,
-      body: { linkOnly: true },
+      body: { linkOnly: true, reviewed: {
+        rounding: "half-up",
+        customerPhone: SNAPSHOT_PAYLOAD.customerPhone, customerName: null, jobTitle: null,
+        clientSentence: null, exclusions: null, totalCents: 99999,
+        currencyCode: "ILS", countryCode: null, vatPercent: 18,
+        lineItems: [{ name: "Edited faucet", quantity: 1, unitPriceCents: 99999, unit: null, roomName: null }],
+      } },
       sender,
       now,
       publicBaseUrl: "https://quotes.example",
@@ -494,7 +504,7 @@ describe("postgres integration", { concurrency: false }, () => {
     }));
     assert.equal(refreshed.status, 200);
     if (refreshed.status === 200) {
-      assert.equal(refreshed.json.approvalUrl, undefined);
+      assert.ok(refreshed.json.approvalUrl);
       assert.equal(refreshed.json.status, "draft_local");
     }
     const afterRefresh = await snapshotText(snapshotId);
@@ -504,9 +514,12 @@ describe("postgres integration", { concurrency: false }, () => {
       `SELECT token_hash FROM quote_approval_tokens WHERE quote_id = $1`,
       [quoteId],
     );
-    assert.equal((tokenRow.rows[0] as { token_hash: string }).token_hash, hashApprovalToken(token));
+    const newToken = new URL(refreshed.json.approvalUrl!).pathname.split("/").pop()!;
+    assert.ok(newToken !== token);
+    assert.ok((tokenRow.rows[0] as { token_hash: string }).token_hash === hashApprovalToken(newToken));
+    assert.equal((await approvalHttpResult({ token, queryFn: query, now })).status, 404);
 
-    const current = await approvalHttpResult({ token, queryFn: query, now });
+    const current = await approvalHttpResult({ token: newToken, queryFn: query, now });
     assert.equal(current.status, 200);
     assert.match(current.html, />Approve</);
     assert.match(current.html, /Edited Faucet/);
@@ -514,7 +527,8 @@ describe("postgres integration", { concurrency: false }, () => {
     assert.equal(current.html.includes("This quote was updated"), false);
 
     const approved = await withTransaction((tx) => approvalHttpResult({
-      token,
+      token: newToken,
+      seen: current.html.match(/name="seen" value="([^"]+)"/)?.[1],
       action: "approve",
       queryFn: tx,
       now,
@@ -542,7 +556,7 @@ describe("postgres integration", { concurrency: false }, () => {
     ));
 
     const repeat = await withTransaction((tx) => approvalHttpResult({
-      token,
+      token: newToken,
       action: "decline",
       queryFn: tx,
       now: new Date(now.getTime() + 60_000),
@@ -584,10 +598,11 @@ describe("postgres integration", { concurrency: false }, () => {
     app.use("/q", approvalRouter);
     const server = await listen(app);
     try {
-      const [approveRes, declineRes] = await Promise.all([
-        fetch(`${server.url}/q/${open.token}/approve`, { method: "POST" }),
-        fetch(`${server.url}/q/${open.token}/decline`, { method: "POST" }),
-      ]);
+      const seen = approvalSeenMoney(parseSnapshotPayload(SNAPSHOT_PAYLOAD)!);
+      const [approveRes, declineRes] = await Promise.all(["approve", "decline"].map(action =>
+        fetch(`${server.url}/q/${open.token}/${action}`, {
+          method: "POST", body: new URLSearchParams({ seen }),
+        })));
       const approveHtml = await approveRes.text();
       const declineHtml = await declineRes.text();
       const statuses = [approveRes.status, declineRes.status].sort((a, b) => a - b);

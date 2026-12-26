@@ -20,12 +20,15 @@ import {
   customerQuoteMoneyChanged,
   type CustomerQuotePayload,
 } from "./customer-payload.js";
-import { buildQuoteSnapshotPayload, type SnapshotQueryFn } from "./quote-snapshot.js";
+import { buildQuoteSnapshotPayload, normalizeSnapshotBrand, type SnapshotQueryFn } from "./quote-snapshot.js";
+import { quoteSendError, validSnapshotTotals } from "./send-readiness.js";
+import { lineAmountCents } from "./option-groups.js";
 import { isFrozenQuoteStatus } from "./statuses.js";
 import {
   formatMoneyCents,
   formatVatPercent,
   parseCountryCode,
+  parseCurrencyCode,
   parseVatPercent,
   taxLabelForCountry,
   type CurrencyCode,
@@ -41,18 +44,13 @@ export const APPROVAL_EXPIRED_MESSAGE = "This quote has expired";
 export const APPROVAL_UPDATED_MESSAGE =
   "This quote was updated, ask your contractor for the latest version";
 
-/** Live draft rows used only to see if lines or the total moved since the snapshot. */
 export const SELECT_APPROVAL_QUOTE_SQL = `SELECT
-    customer_phone,
-    customer_name,
-    job_title,
-    total_cents,
-    client_sentence,
-    exclusions,
-    private_note,
-    rooms
-  FROM quotes
-  WHERE id = $1`;
+    q.customer_phone, q.customer_name, q.job_title, q.total_cents,
+    q.client_sentence, q.exclusions, q.rooms,
+    c.display_name, c.trade, c.currency_code, c.vat_percent, c.country_code
+  FROM quotes q
+  JOIN contractors c ON c.id = q.contractor_id
+  WHERE q.id = $1`;
 
 export const SELECT_APPROVAL_LINES_SQL = `SELECT ${LINE_ITEM_COLUMNS}
   FROM quote_line_items
@@ -252,6 +250,7 @@ export function parseSnapshotPayload(value: unknown): CustomerQuotePayload | nul
     return null;
   }
   const obj = raw as Record<string, unknown>;
+  if (obj.rounding !== undefined && obj.rounding !== "half-up") return null;
   if (!Array.isArray(obj.lineItems)) {
     return null;
   }
@@ -291,6 +290,7 @@ export function parseSnapshotPayload(value: unknown): CustomerQuotePayload | nul
     ? obj.currencyCode
     : "USD";
   return {
+    ...(obj.rounding === "half-up" ? { rounding: obj.rounding } : {}),
     customerPhone: typeof obj.customerPhone === "string" ? obj.customerPhone : null,
     customerName: typeof obj.customerName === "string" && obj.customerName.trim() !== ""
       ? obj.customerName.trim()
@@ -340,7 +340,8 @@ export function approvalPageModel(args: {
       quantityLabel: quantityLabel(item.quantity, item.unit),
       unitPriceLabel: formatApprovalLineMoney(item.unitPriceCents, currency),
       amountLabel: formatApprovalLineMoney(
-        isTbd ? null : Math.round(item.unitPriceCents! * item.quantity),
+        isTbd ? null : args.payload.rounding === "half-up"
+          ? lineAmountCents(item) : Math.round(item.unitPriceCents! * item.quantity),
         currency,
       ),
       isTbd,
@@ -711,23 +712,28 @@ type LiveQuoteRow = {
   total_cents: number;
   client_sentence: string | null;
   exclusions: string | null;
-  private_note: string | null;
+  display_name?: string | null;
+  trade?: string | null;
+  currency_code?: string | null;
+  vat_percent?: string | number | null;
+  country_code?: string | null;
   rooms: unknown;
 };
 
-/**
- * True when a draft's customer lines or total differ from the issued snapshot.
- * Frozen quotes are not checked here.
- */
 export async function draftSnapshotIsStale(
   queryFn: SnapshotQueryFn,
   row: ApprovalRow,
 ): Promise<boolean> {
   const issued = parseSnapshotPayload(row.payload);
-  if (!issued) return true;
+  if (!issued || quoteSendError(issued.lineItems)) return true;
   const quoteResult = await queryFn(SELECT_APPROVAL_QUOTE_SQL, [row.quote_id]);
   if (quoteResult.rows.length === 0) return true;
   const live = quoteResult.rows[0] as LiveQuoteRow;
+  if (live.vat_percent != null && parseVatPercent(live.vat_percent) == null) return true;
+  const issuedBrand = normalizeSnapshotBrand(row.contractor_display_name, row.contractor_trade);
+  const liveBrand = normalizeSnapshotBrand(live.display_name, live.trade);
+  if (live.display_name !== undefined && liveBrand.displayName !== issuedBrand.displayName) return true;
+  if (live.trade !== undefined && liveBrand.trade !== issuedBrand.trade) return true;
   const lineResult = await queryFn(SELECT_APPROVAL_LINES_SQL, [row.quote_id]);
   const current = buildQuoteSnapshotPayload({
     quote: {
@@ -737,15 +743,15 @@ export async function draftSnapshotIsStale(
       total_cents: live.total_cents,
       client_sentence: live.client_sentence,
       exclusions: live.exclusions,
-      private_note: live.private_note,
+      private_note: null,
       rooms: live.rooms,
     },
     lineItems: lineResult.rows as QuoteLineItemRow[],
-    currencyCode: issued.currencyCode,
-    vatPercent: issued.vatPercent,
-    countryCode: issued.countryCode,
+    currencyCode: live.currency_code === undefined ? issued.currencyCode : parseCurrencyCode(live.currency_code),
+    vatPercent: live.vat_percent === undefined ? issued.vatPercent : parseVatPercent(live.vat_percent),
+    countryCode: live.country_code === undefined ? issued.countryCode : parseCountryCode(live.country_code),
   });
-  return customerQuoteMoneyChanged(issued, current);
+  return !validSnapshotTotals(current) || customerQuoteMoneyChanged(issued, current);
 }
 
 async function resolveApprovalView(
@@ -795,12 +801,6 @@ function flagAlreadyDecided(view: ApprovalView): ApprovalView {
  * are not approved. A draft decision also stamps sent_at when it is null.
  * The snapshot row is never updated.
  */
-function seenMatchesIssuedSnapshot(payload: unknown, seen: string): boolean {
-  const issued = parseSnapshotPayload(payload);
-  if (!issued) return false;
-  return seen === approvalSeenMoney(issued);
-}
-
 export async function decideApproval(
   queryFn: SnapshotQueryFn,
   token: string,
@@ -812,15 +812,17 @@ export async function decideApproval(
     return { kind: "not_found" };
   }
   const tokenHash = hashApprovalToken(token);
-  const row = await loadApprovalRow(queryFn, tokenHash, true);
-  if (!row) {
+  const locked = await loadApprovalRow(queryFn, tokenHash, true);
+  if (!locked) return { kind: "not_found" };
+  const row = await loadApprovalRow(queryFn, tokenHash, false);
+  if (!row || row.quote_id !== locked.quote_id) {
     return { kind: "not_found" };
   }
   const current = await resolveApprovalView(queryFn, row, now, token);
   if (current.kind !== "open") {
     return flagAlreadyDecided(current);
   }
-  if (seen !== undefined && !seenMatchesIssuedSnapshot(row.payload, seen)) {
+  if (seen !== current.page.seen) {
     return { kind: "updated" };
   }
   const sql = action === "approve" ? MARK_QUOTE_APPROVED_SQL : MARK_QUOTE_DECLINED_SQL;

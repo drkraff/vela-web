@@ -14,6 +14,9 @@ import { query, withTransaction } from "../db/connection.js";
 import pool from "../db/connection.js";
 import { runMigrations } from "../db/migrate.js";
 import { createQuotesRouter } from "../routes/quotes-router.js";
+import { applyOnboardingProfile } from "../onboarding/profile.js";
+import { approvalHttpResult } from "../quotes/approval-page.js";
+import type { CustomerQuotePayload } from "../quotes/customer-payload.js";
 import { errorHandler, requestIdMiddleware } from "../log/http.js";
 import {
   QUOTE_STATUS_LOCKED_ERROR,
@@ -130,6 +133,176 @@ describe("quote lifecycle guard", { concurrency: false }, () => {
 
   after(async () => {
     await pool.end();
+  });
+
+  it("reloads fractional tax and preserves rounded draft, approval and sent amounts", async () => {
+    const contractorId = await insertContractor();
+    const server = await listen(quotesApp());
+    const headers = { authorization: bearer(contractorId), "content-type": "application/json" };
+    try {
+      for (const [rate, quantity, unitPriceCents, subtotal, tax, total] of [
+        [8.25, 1, 100000, 100000, "$82.50", "$1,082.50"],
+        [8.2, 1, 10250, 10250, "$8.41", "$110.91"],
+        [0, 0.69, 1150, 794, "$0.00", "$7.94"],
+      ] as const) {
+        const saved = await withTransaction(tx => applyOnboardingProfile(tx, {
+          contractorId, trade: "electrical", hourlyRateCents: 1150, markupPercent: null,
+          currencyCode: "USD", countryCode: "US", vatPercent: rate,
+        }));
+        assert.equal(saved.status, 200);
+        const created = await fetch(`${server.url}/quotes`, {
+          method: "POST", headers, body: JSON.stringify({ clientKey: randomUUID(), status: "draft_local" }),
+        });
+        const { quote } = await created.json() as QuoteBody;
+        const url = `${server.url}/quotes/${quote.id}`;
+        const put = (body: object) => fetch(url, { method: "PUT", headers, body: JSON.stringify(body) });
+        const line = { name: "Labor", quantity, unitPriceCents, unit: "hour", roomName: null };
+        assert.equal((await put({ lineItems: [line] })).status, 200);
+        const read = async () => (await (await fetch(url, { headers })).json()).quote;
+        assert.equal((await read()).totalCents, subtotal);
+        const reviewed: CustomerQuotePayload = {
+          rounding: "half-up", customerName: null, customerPhone: null, jobTitle: null,
+          clientSentence: null, exclusions: null, countryCode: "US", currencyCode: "USD",
+          vatPercent: rate, totalCents: subtotal, lineItems: [line],
+        };
+        const response = await fetch(`${url}/send`, {
+          method: "POST", headers, body: JSON.stringify({ linkOnly: true, reviewed }),
+        });
+        assert.equal(response.status, 201);
+        const { approvalUrl } = await response.json();
+        const token = new URL(approvalUrl).pathname.split("/").pop()!;
+        assert.equal((await put({ status: "sent", reviewed })).status, 200);
+        await query("UPDATE contractors SET vat_percent = 10 WHERE id = $1", [contractorId]);
+        assert.deepEqual((await read()).customerQuote, reviewed);
+        const view = await approvalHttpResult({ token, now: new Date(), queryFn: query });
+        assert.ok(view.html.includes(tax) && view.html.includes(total));
+      }
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("retires the first customer's link and freezes the second customer's reviewed terms", async () => {
+    const contractorId = await insertContractor();
+    await query("UPDATE contractors SET country_code = 'US', currency_code = 'USD', vat_percent = 8 WHERE id = $1", [contractorId]);
+    const server = await listen(quotesApp());
+    const headers = { authorization: bearer(contractorId), "content-type": "application/json" };
+    try {
+      const created = await fetch(`${server.url}/quotes`, {
+        method: "POST", headers, body: JSON.stringify({ clientKey: randomUUID(), status: "draft_local" }),
+      });
+      assert.equal(created.status, 201);
+      const { quote } = await created.json() as QuoteBody;
+      const url = `${server.url}/quotes/${quote.id}`;
+      const put = (body: object) => fetch(url, { method: "PUT", headers, body: JSON.stringify(body) });
+      const send = (body: object) => fetch(`${url}/send`, {
+        method: "POST", headers, body: JSON.stringify({ linkOnly: true, ...body }),
+      });
+      const line = { name: "Installation", quantity: 1, unit: "job", unitPriceCents: 100000, roomName: null };
+      const first: CustomerQuotePayload = {
+        rounding: "half-up",
+        customerName: "Alex Smith", customerPhone: null, jobTitle: "Service", exclusions: "Paint",
+        clientSentence: "First floor only.", countryCode: "US", currencyCode: "USD", vatPercent: 8,
+        lineItems: [line], totalCents: 100000,
+      };
+      assert.equal((await put(first)).status, 200);
+      const issue = async (reviewed: CustomerQuotePayload, status: number, knownToken?: string) => {
+        const res = await send({ reviewed, knownToken });
+        assert.equal(res.status, status);
+        const data = await res.json() as { approvalUrl: string; customerQuote: CustomerQuotePayload };
+        assert.deepEqual(data.customerQuote, reviewed);
+        return new URL(data.approvalUrl).pathname.split("/").pop()!;
+      };
+      const view = (token: string) => approvalHttpResult({ token, now: new Date(), queryFn: query });
+      const decide = (token: string, seen?: string) => withTransaction(tx =>
+        approvalHttpResult({ token, now: new Date(), queryFn: tx, action: "approve", seen }));
+      const original = await issue(first, 201);
+      const initial = await view(original);
+      assert.match(initial.html, /\$1,080\.00/);
+      const priorSeen = initial.html.match(/name="seen" value="([^"]+)"/)?.[1];
+      assert.ok(priorSeen);
+      assert.equal((await put({ privateNote: "Internal only" })).status, 200);
+      assert.ok(await issue(first, 200, original) === original);
+      await query("UPDATE contractors SET vat_percent = 9 WHERE id = $1", [contractorId]);
+      assert.doesNotMatch((await view(original)).html, />Approve</);
+      const next = { ...first, customerName: "Jamie Jones", clientSentence: "Second floor only.", vatPercent: 9 };
+      assert.equal((await put(next)).status, 200);
+      assert.equal((await send({ reviewed: first, knownToken: original })).status, 409);
+      assert.equal((await put({ status: "sent", reviewed: first })).status, 409);
+      const replacement = await issue(next, 200, original);
+      assert.ok(replacement !== original);
+      const retired = await view(original);
+      assert.equal(retired.status, 404);
+      assert.doesNotMatch(retired.html, /Jamie|Second floor/);
+      assert.equal((await decide(original, priorSeen)).status, 404);
+      const current = await view(replacement);
+      assert.match(current.html, /Jamie Jones/);
+      assert.match(current.html, /\$1,090\.00/);
+      assert.doesNotMatch(current.html, /Alex Smith|Internal only/);
+      assert.equal((await decide(replacement)).status, 409);
+      assert.equal((await decide(replacement, priorSeen)).status, 409);
+      assert.equal((await put({ status: "sent", reviewed: first })).status, 409);
+      assert.equal((await put({ status: "sent", reviewed: next })).status, 200);
+      await query("UPDATE contractors SET vat_percent = 10 WHERE id = $1", [contractorId]);
+      assert.equal((await put({ status: "sent", reviewed: first })).status, 409);
+      assert.equal((await put({ status: "sent", reviewed: next })).status, 200);
+      const read = await (await fetch(url, { headers })).json() as { quote: { customerQuote: CustomerQuotePayload } };
+      assert.deepEqual(read.quote.customerQuote, next);
+      const list = await (await fetch(`${server.url}/quotes`, { headers })).json() as { quotes: typeof read.quote[] };
+      assert.deepEqual(list.quotes[0]?.customerQuote, next);
+      assert.match((await view(replacement)).html, /\$1,090\.00/);
+      assert.equal((await decide(replacement, current.html.match(/name="seen" value="([^"]+)"/)?.[1])).status, 200);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("saves a partial draft but blocks sharing and sent status until both valves are priced", async () => {
+    const contractorId = await insertContractor();
+    const server = await listen(quotesApp());
+    const headers = { authorization: bearer(contractorId), "content-type": "application/json" };
+    const work = { name: "Installation", quantity: 1, unitPriceCents: 83000, unit: "job" };
+    const valves = { name: "Valves", quantity: 2, unitPriceCents: null, unit: "each" };
+    const priced = [work, { ...valves, unitPriceCents: 3500 }];
+    try {
+      const created = await fetch(`${server.url}/quotes`, {
+        method: "POST", headers,
+        body: JSON.stringify({ clientKey: randomUUID(), status: "draft_local", totalCents: 0 }),
+      });
+      assert.equal(created.status, 201);
+      const { quote } = await created.json() as QuoteBody;
+      const url = `${server.url}/quotes/${quote.id}`;
+      const put = (body: object) => fetch(url, { method: "PUT", headers, body: JSON.stringify(body) });
+      const send = (linkOnly: boolean) => fetch(`${url}/send`, {
+        method: "POST", headers, body: JSON.stringify({ linkOnly }),
+      });
+      const read = async () => (await (await fetch(url, { headers })).json()) as QuoteBody;
+
+      assert.equal((await put({ lineItems: [work, valves] })).status, 200);
+      assert.equal((await send(true)).status, 400);
+      assert.equal((await send(false)).status, 400);
+      assert.equal((await put({ status: "sent" })).status, 400);
+      const draft = await read();
+      assert.equal(draft.quote.totalCents, 83000);
+      assert.equal(draft.quote.sentAt, null);
+      assert.equal(draft.quote.status, "draft_local");
+
+      assert.equal((await put({ lineItems: priced })).status, 200);
+      assert.equal((await put({ status: "sent", lineItems: [work, valves] })).status, 400);
+      assert.equal((await read()).quote.totalCents, 90000);
+      assert.equal((await send(true)).status, 201);
+      assert.equal((await put({ lineItems: [work, valves] })).status, 200);
+      assert.equal((await send(true)).status, 400);
+      assert.equal((await put({ status: "sent" })).status, 400);
+      assert.equal((await put({ status: "sent", lineItems: priced })).status, 200);
+      assert.equal((await put({ lineItems: [work, valves] })).status, 409);
+      const frozen = await read();
+      assert.equal(frozen.quote.totalCents, 90000);
+      assert.equal(frozen.quote.status, "sent");
+      assert.equal(frozen.lineItems.find((line) => line.name === "Valves")?.unitPriceCents, 3500);
+    } finally {
+      await server.close();
+    }
   });
 
   it("creates, edits, sends, and duplicates a sent quote into a new draft", async () => {

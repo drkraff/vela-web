@@ -21,7 +21,7 @@ import {
   registerHebrewFonts,
   reorderBidiLine,
 } from "./pdf-hebrew";
-import { toCustomerQuotePayload } from "./quote-logic";
+import { customerLineCents, customerTotalError, isFrozenStatus, quoteShareError, toCustomerQuotePayload } from "./quote-logic";
 
 type Rgb = [number, number, number];
 
@@ -144,12 +144,21 @@ export function buildWhatsAppHref(
   return digits ? `https://wa.me/${digits}?text=${encoded}` : `https://wa.me/?text=${encoded}`;
 }
 
+function shareablePayload(quote: Quote, contractor: ContractorProfile | null) {
+  const payload = toCustomerQuotePayload(quote, contractor);
+  if (!isFrozenStatus(quote.status)) {
+    const error = quoteShareError(quote.lineItems) ?? customerTotalError(payload);
+    if (error) throw new Error(error);
+  }
+  return payload;
+}
+
 export function buildQuoteShareMessage(
   quote: Quote,
   contractor: ContractorProfile | null,
   approvalUrl: string | null,
 ): string {
-  const payload = toCustomerQuotePayload(quote, contractor);
+  const payload = shareablePayload(quote, contractor);
   const greeting = payload.customerName ? `Hi ${payload.customerName}, ` : "Hi, ";
   const job = payload.jobTitle ? ` for ${payload.jobTitle}` : "";
   const totals = computeTaxTotals(payload.totalCents, payload.vatPercent);
@@ -163,7 +172,7 @@ export function buildFollowUpMessage(
   contractor: ContractorProfile | null,
   approvalUrl: string | null,
 ): string {
-  const payload = toCustomerQuotePayload(quote, contractor);
+  const payload = shareablePayload(quote, contractor);
   const firstName = payload.customerName?.trim().split(/\s+/)[0] || null;
   const greeting = firstName ? `Hi ${firstName}, ` : "Hi, ";
   const job = payload.jobTitle ? ` for ${payload.jobTitle}` : "";
@@ -321,11 +330,12 @@ export async function buildCustomerQuotePdfDoc(
   isRtl: boolean;
   unicodeFontActive: boolean;
   filename: string;
+  shareTitle: string;
   renderedText: string[];
 }> {
+  const payload = shareablePayload(quote, contractor);
   const { jsPDF: JsPDF } = await import("jspdf");
   const settings = normalizePdfSettings(rawSettings ?? readPdfSettings());
-  const payload = toCustomerQuotePayload(quote, contractor);
   const format: "a4" | "letter" = payload.countryCode === "IL" ? "a4" : "letter";
   const palette = buildPalette(settings.theme, settings.accentColor);
 
@@ -705,7 +715,7 @@ export async function buildCustomerQuotePdfDoc(
   for (const section of orderedSections) {
     const sectionSubtotal = section.items.reduce(
       (sum, item) =>
-        sum + (item.unitPriceCents != null ? Math.round(item.quantity * item.unitPriceCents) : 0),
+        sum + customerLineCents(item, payload),
       0,
     );
 
@@ -774,7 +784,7 @@ export async function buildCustomerQuotePdfDoc(
       // End-aligned amount
       const amountText =
         item.unitPriceCents != null
-          ? formatMoneyCents(Math.round(item.quantity * item.unitPriceCents), payload.currencyCode)
+          ? formatMoneyCents(customerLineCents(item, payload), payload.currencyCode)
           : "TBD";
       doc.setFont(fontFamily, "bold");
       doc.setFontSize(11.5);
@@ -1085,7 +1095,8 @@ export async function buildCustomerQuotePdfDoc(
     format,
     isRtl,
     unicodeFontActive,
-    filename: buildPdfFilename(quote),
+    filename: buildPdfFilename(payload),
+    shareTitle: payload.jobTitle || "Quote",
     renderedText,
   };
 }
@@ -1109,8 +1120,9 @@ export async function shareOrDownloadPdf(
   contractor: ContractorProfile | null,
   approvalUrl: string | null,
   settings?: PdfSettings,
+  beforeHandoff?: () => Promise<void>,
 ): Promise<"shared" | "downloaded"> {
-  const { doc, filename } = await buildCustomerQuotePdfDoc(
+  const { doc, filename, shareTitle } = await buildCustomerQuotePdfDoc(
     quote,
     contractor,
     approvalUrl,
@@ -1119,6 +1131,7 @@ export async function shareOrDownloadPdf(
   const blob = doc.output("blob");
   const file = new File([blob], filename, { type: "application/pdf" });
 
+  if (beforeHandoff) await beforeHandoff();
   if (
     typeof navigator !== "undefined" &&
     "canShare" in navigator &&
@@ -1126,7 +1139,7 @@ export async function shareOrDownloadPdf(
     navigator.canShare({ files: [file] })
   ) {
     await navigator.share({
-      title: quote.jobTitle || "Quote",
+      title: shareTitle,
       text: buildQuoteShareMessage(quote, contractor, approvalUrl),
       files: [file],
     });

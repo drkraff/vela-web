@@ -1,6 +1,7 @@
 import { customerUnitLabel } from "../catalog/units.js";
 import { formatMoneyCents, type CurrencyCode } from "../money/currency.js";
 import { formatApprovalLineMoney } from "../quotes/approval-page.js";
+import { lineAmountCents } from "../quotes/option-groups.js";
 import { capitalizeItemName } from "../quotes/customer-fields.js";
 import type { VoiceExtractResult } from "../types/voice.js";
 import { parseSpokenHours } from "../workers/voice-price-attach.js";
@@ -66,7 +67,7 @@ function amountCents(unitPriceCents: number | null, quantity: number): number | 
     return null;
   }
   if (!Number.isFinite(quantity)) return null;
-  return Math.round(unitPriceCents * quantity);
+  return lineAmountCents({ unitPriceCents, quantity });
 }
 
 function printedQuote(

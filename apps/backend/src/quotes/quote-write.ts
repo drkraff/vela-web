@@ -1,4 +1,5 @@
 import { parseCatalogUnit } from "../catalog/units.js";
+import { parseVatPercent } from "../money/currency.js";
 import type { QuoteResponse } from "../types/quotes.js";
 import {
   LINE_ITEM_COLUMNS,
@@ -47,9 +48,15 @@ import {
 import {
   parseOptionalRoomId,
   parseOptionalRooms,
+  roomsFromDb,
   type QuoteRoom,
 } from "./rooms.js";
 import { isUuid } from "./photos.js";
+import { parseSnapshotPayload } from "./approval-page.js";
+import { normalizeSnapshotBrand, SELECT_SNAPSHOT_FOR_QUOTE_SQL } from "./quote-snapshot.js";
+import { customerQuoteMoneyChanged, toCustomerQuotePayload } from "./customer-payload.js";
+import { SELECT_CONTRACTOR_BRAND_SQL } from "./send-quote.js";
+import { quoteSendError, validSnapshotTotals } from "./send-readiness.js";
 import {
   coerceStoredQuantity,
   isStorableHours,
@@ -901,6 +908,15 @@ export async function applyQuotePut(
 
   // Share-again on an already-sent quote: no error, do not rewrite sent_at.
   if (isIdempotentShareSentPut(current.status, parsed)) {
+    const reviewed = asBodyObject(args.body).reviewed;
+    if (reviewed !== undefined) {
+      const snapshot = await queryFn(SELECT_SNAPSHOT_FOR_QUOTE_SQL, [args.quoteId]);
+      const issued = parseSnapshotPayload((snapshot.rows[0] as { payload: unknown } | undefined)?.payload);
+      const expected = parseSnapshotPayload(reviewed);
+      if (!issued || !expected || customerQuoteMoneyChanged(issued, expected)) {
+        return { status: 409, json: { error: "A different version was sent. Reload the quote." } };
+      }
+    }
     return { status: 200, json: { quote: quoteRowToResponse(current) } };
   }
 
@@ -918,30 +934,79 @@ export async function applyQuotePut(
   let resolvedLines: ResolvedLineItem[] | undefined;
   let totalCents = parsed.totalCents;
 
-  if (parsed.lineItems !== undefined) {
+  if (parsed.lineItems !== undefined || parsed.totalCents !== undefined || parsed.status === "sent") {
     const existingResult = await queryFn(SELECT_LINE_ITEMS_SQL, [args.quoteId]);
-    resolvedLines = resolveReplacementLineItems(
-      parsed.lineItems,
-      existingResult.rows as QuoteLineItemRow[],
-    );
-    totalCents = totalCentsFromLineItems(resolvedLines);
-  } else if (parsed.totalCents !== undefined) {
-    const existingResult = await queryFn(SELECT_LINE_ITEMS_SQL, [args.quoteId]);
-    const fromLines = totalCentsFromLineItems(
-      (existingResult.rows as QuoteLineItemRow[]).map((row) => ({
-        quantity: coerceStoredQuantity(row.quantity),
-        unitPriceCents: row.unit_price_cents,
-        optionRole: row.option_role,
-        optionGroupId: row.option_group_id,
-      })),
-    );
-    if (parsed.totalCents !== fromLines) {
-      return {
-        status: 400,
-        json: { error: "totalCents does not match the line items" },
-      };
+    const existing = existingResult.rows as QuoteLineItemRow[];
+    if (parsed.lineItems !== undefined) {
+      resolvedLines = resolveReplacementLineItems(parsed.lineItems, existing);
     }
-    totalCents = fromLines;
+    const effectiveLines = resolvedLines ?? existing.map((row) => ({
+      name: row.name,
+      unit: row.unit,
+      roomId: row.room_id,
+      quantity: coerceStoredQuantity(row.quantity),
+      unitPriceCents: row.unit_price_cents,
+      optionRole: row.option_role,
+      optionGroupId: row.option_group_id,
+    }));
+    if (parsed.status === "sent") {
+      const error = quoteSendError(effectiveLines);
+      if (error) return { status: 400, json: { error } };
+      const snapshot = await queryFn(SELECT_SNAPSHOT_FOR_QUOTE_SQL, [args.quoteId]);
+      const reviewed = asBodyObject(args.body).reviewed;
+      const conflict = { status: 409, json: { error: "Quote changed. Review it again before marking sent." } } as const;
+      if (!resolvedLines && current.total_cents !== totalCentsFromLineItems(effectiveLines)) return conflict;
+      if (reviewed !== undefined && !snapshot.rows.length) return conflict;
+      if (snapshot.rows.length > 0) {
+        const saved = snapshot.rows[0] as {
+          payload: unknown; contractor_display_name: string | null; contractor_trade: string | null;
+        };
+        const issued = parseSnapshotPayload(saved.payload);
+        if (!issued || quoteSendError(issued.lineItems)) {
+          return {
+            status: 400,
+            json: { error: "Refresh the incomplete approval link before marking this quote sent" },
+          };
+        }
+        if (reviewed !== undefined) {
+          const expected = parseSnapshotPayload(reviewed);
+          if (!expected || customerQuoteMoneyChanged(expected, issued)) return conflict;
+        }
+        const profile = await queryFn(SELECT_CONTRACTOR_BRAND_SQL, [args.contractorId]);
+        const business = profile.rows[0] as {
+          display_name: string | null; trade: string | null; country_code: string | null;
+          currency_code: string | null; vat_percent: number | null;
+        };
+        if (!business || (business.vat_percent != null && parseVatPercent(business.vat_percent) == null)) return conflict;
+        const brand = normalizeSnapshotBrand(business.display_name, business.trade);
+        if (brand.displayName !== (saved.contractor_display_name ?? null) ||
+            brand.trade !== (saved.contractor_trade ?? null)) return conflict;
+        const effective = toCustomerQuotePayload({
+          customerName: parsed.customerName === undefined ? current.customer_name : parsed.customerName,
+          customerPhone: parsed.customerPhone === undefined ? current.customer_phone : parsed.customerPhone,
+          jobTitle: parsed.jobTitle === undefined ? current.job_title : parsed.jobTitle,
+          clientSentence: parsed.clientSentence === undefined ? current.client_sentence : parsed.clientSentence,
+          exclusions: parsed.exclusions === undefined ? current.exclusions : parsed.exclusions,
+          totalCents: totalCentsFromLineItems(effectiveLines),
+          currencyCode: business.currency_code,
+          countryCode: business.country_code,
+          vatPercent: business.vat_percent,
+          rooms: parsed.rooms ?? roomsFromDb(current.rooms),
+          lineItems: effectiveLines,
+        });
+        if (!validSnapshotTotals(effective) || customerQuoteMoneyChanged(issued, effective)) return conflict;
+      }
+    }
+    if (resolvedLines !== undefined || parsed.totalCents !== undefined) {
+      const fromLines = totalCentsFromLineItems(effectiveLines);
+      if (resolvedLines === undefined && parsed.totalCents !== fromLines) {
+        return {
+          status: 400,
+          json: { error: "totalCents does not match the line items" },
+        };
+      }
+      totalCents = fromLines;
+    }
   }
 
   if (totalCents !== undefined && !isStorableNonNegativeCents(totalCents)) {

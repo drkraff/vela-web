@@ -16,7 +16,7 @@ const migrationsDir = path.join(repoRoot, "apps/backend/src/db/migrations");
 const NUMBER_RE = /^(\d{3,})_/;
 
 const EDITED =
-  "025_fractional_quantity.sql was edited, but it is already on origin/master. Applied migrations are append-only: add a new file instead of changing this one.";
+  "025_fractional_quantity.sql was edited, but it is already on origin/main. Applied migrations are append-only: add a new file instead of changing this one.";
 
 function disk(): MigrationFile[] {
   return readMigrationsFromDisk(migrationsDir);
@@ -37,9 +37,9 @@ function nextMigrationNumber(files: MigrationFile[]): string {
 }
 
 describe("migration audit", () => {
-  it("accepts the files on this branch against origin/master", () => {
+  it("accepts the files on this branch against origin/main", () => {
     assert.deepEqual(auditWorkingTree(repoRoot), []);
-    const result = spawnSync(process.execPath, ["scripts/check-migrations.mjs"], {
+    const result = spawnSync(process.execPath, ["--import", "tsx", "apps/backend/src/db/migration-audit.ts"], {
       cwd: repoRoot,
       encoding: "utf8",
     });
@@ -73,7 +73,7 @@ describe("migration audit", () => {
     );
   });
 
-  it("rejects an edit to a migration that is already on origin/master", () => {
+  it("rejects an edit to a migration that is already on origin/main", () => {
     const base = disk();
     const head = base.map((file) =>
       file.name === "025_fractional_quantity.sql"
@@ -84,12 +84,12 @@ describe("migration audit", () => {
     assert.deepEqual(errors, [EDITED]);
   });
 
-  it("rejects deleting a migration that is already on origin/master", () => {
+  it("rejects deleting a migration that is already on origin/main", () => {
     const base = disk();
     const head = base.filter((file) => file.name !== "025_fractional_quantity.sql");
     const errors = auditMigrations({ head, base });
     assert.ok(
-      errors.some((error) => error.startsWith("025_fractional_quantity.sql was removed, but it is already on origin/master")),
+      errors.some((error) => error.startsWith("025_fractional_quantity.sql was removed, but it is already on origin/main")),
       errors.join("\n"),
     );
   });

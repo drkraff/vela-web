@@ -35,6 +35,7 @@ describe("toCustomerQuotePayload", () => {
     });
 
     assert.deepEqual(payload, {
+      rounding: "half-up",
       customerPhone: "+15555550100",
       customerName: null,
       jobTitle: null,
@@ -297,7 +298,37 @@ describe("customerQuoteMoneyChanged", () => {
     ],
   };
 
-  it("ignores fields that are not lines or the total", () => {
+  it("uses an opaque version for the full customer payload and ignores private fields", () => {
+    const base = toCustomerQuotePayload({
+      ...issued, customerPhone: "synthetic recipient", currencyCode: "USD", countryCode: "US",
+    });
+    const version = approvalSeenMoney(base);
+    assert.ok(/^[0-9a-f]{64}$/.test(version));
+    const changes = [
+      { customerName: "Sam" },
+      { customerPhone: null },
+      { jobTitle: "Bath remodel" },
+      { clientSentence: "Includes disposal" },
+      { exclusions: "Paint" },
+      { currencyCode: "ILS" },
+      { countryCode: "IL" },
+      { vatPercent: 8.25 },
+      { vatPercent: null },
+    ] as const;
+    for (const change of changes) {
+      const changed = { ...base, ...change };
+      assert.equal(customerQuoteMoneyChanged(base, changed), true);
+      assert.notEqual(approvalSeenMoney(changed), version);
+    }
+    const privateEdit = {
+      ...base, jobTitle: " ", customerPhone: "  synthetic recipient ", privateNote: SECRET_JOB,
+      lineItems: base.lineItems.map((line) => ({ ...line, privateNote: SECRET_LINE, priceSource: "spoken" })),
+    };
+    assert.equal(customerQuoteMoneyChanged(base, privateEdit), false);
+    assert.equal(approvalSeenMoney(privateEdit), version);
+  });
+
+  it("treats copies of the same item list as unchanged", () => {
     assert.equal(customerQuoteMoneyChanged(issued, {
       ...issued,
       lineItems: issued.lineItems.map((item) => ({ ...item })),

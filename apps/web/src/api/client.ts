@@ -3,12 +3,15 @@ import type {
   ContractorProfile,
   CountryCode,
   CurrencyCode,
+  CustomerQuotePayload,
   Quote,
   QuoteLineItem,
   QuotePhoto,
   RateCardEntry,
   UnitSystem,
 } from "../types/models";
+import { sameCustomerQuote } from "../domain/customer-version";
+import { isFrozenStatus } from "../domain/quote-logic";
 
 const API_BASE = (import.meta.env.VITE_API_URL as string | undefined)?.replace(/\/+$/, "") ?? "";
 
@@ -188,6 +191,13 @@ export function mapServerQuoteToLocal(
       }))
     : (existingLocal?.rooms ?? []);
 
+  const becameFrozen = isFrozenStatus(raw.status as Quote["status"]) &&
+    existingLocal && !isFrozenStatus(existingLocal.status);
+  const customerQuote = raw.customerQuote === undefined
+    ? becameFrozen ? null : existingLocal?.customerQuote
+    : raw.customerQuote as CustomerQuotePayload | null;
+  const sameLink = !becameFrozen &&
+    (raw.customerQuote === undefined || sameCustomerQuote(existingLocal?.customerQuote, customerQuote));
   return {
     localId: existingLocal?.localId ?? serverId,
     serverId,
@@ -213,7 +223,8 @@ export function mapServerQuoteToLocal(
       ? raw.failureStage
       : null) as Quote["failureStage"],
     // Preserve device-local columns
-    approvalUrl: existingLocal?.approvalUrl ?? null,
+    customerQuote,
+    approvalUrl: sameLink ? existingLocal?.approvalUrl ?? null : null,
     followedUpAt: existingLocal?.followedUpAt ?? null,
     followUpDismissed: existingLocal?.followUpDismissed ?? false,
     needsReviewConflict: existingLocal?.needsReviewConflict ?? false,
@@ -330,13 +341,16 @@ export const api = {
     });
   },
 
-  async sendQuote(serverId: string, body: { linkOnly?: boolean; customerPhone?: string | null }) {
+  async sendQuote(serverId: string, body: {
+    linkOnly: true; customerPhone: string | null; reviewed: CustomerQuotePayload; knownToken?: string;
+  }) {
     return apiFetch<{
       quoteId: string;
       status: string;
       sentAt: string | null;
       expiresAt: string;
       approvalUrl?: string;
+      customerQuote?: CustomerQuotePayload;
     }>(`/quotes/${serverId}/send`, {
       method: "POST",
       body: JSON.stringify(body),

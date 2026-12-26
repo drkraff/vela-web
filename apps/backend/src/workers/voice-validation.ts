@@ -1,4 +1,5 @@
 import { parseCatalogUnit, type CatalogUnit } from "../catalog/units.js";
+import { lineAmountCents } from "../quotes/option-groups.js";
 import { displayRateCardName } from "../rate-card/normalize.js";
 import { canonicalVoiceUnit } from "../rate-card/voice-match.js";
 import {
@@ -14,6 +15,7 @@ import {
   attachOneVoicePrice,
   attachVoiceLinePrices,
   ensureLaborLineFromSpokenHours,
+  isSpokenFlatLabor,
   parseSpokenHours,
   voiceLineNeedsRateCard,
   type RateCardCentsLookup,
@@ -108,7 +110,7 @@ function fitVoiceLinesToIntegerColumns(lineItems: ValidatedLineItem[]): {
     if (price == null) {
       return line;
     }
-    const extension = Math.round(line.quantity * price);
+    const extension = lineAmountCents(line);
     const next = total + extension;
     if (
       !isStorableNonNegativeCents(price) ||
@@ -224,7 +226,10 @@ export function buildVoiceLineItems(
 
     const catalogUnit = catalogItem ? parseCatalogUnit(catalogItem.unit) : null;
     const spokenUnit = canonicalVoiceUnit(item.unit);
-    const unit = resolveVoiceUnit(spokenUnit, catalogUnit, linearFeet);
+    const spokenUnitPriceCents = parseSpokenUnitPriceCents(item.spokenUnitPriceCents);
+    const flatLabor = catalogUnit === "hour" &&
+      isSpokenFlatLabor({ name, unit: spokenUnit, quantity: item.quantity, spokenUnitPriceCents });
+    const unit = flatLabor ? "job" : resolveVoiceUnit(spokenUnit, catalogUnit, linearFeet);
 
     const read = readVoiceQuantity(item.quantity, unit);
     lines.push({
@@ -236,7 +241,7 @@ export function buildVoiceLineItems(
         supplied: read.supplied,
       }),
       unit,
-      spokenUnitPriceCents: parseSpokenUnitPriceCents(item.spokenUnitPriceCents),
+      spokenUnitPriceCents,
       spokenMaterialCostCents: parseSpokenUnitPriceCents(item.spokenMaterialCostCents),
       catalogUnitPriceCents: catalogItem?.unit_price_cents ?? null,
       confidence: parseVoiceConfidence(item.confidence),

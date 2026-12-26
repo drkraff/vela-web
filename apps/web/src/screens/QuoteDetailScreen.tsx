@@ -1,4 +1,4 @@
-import { useNavigate, useParams } from "react-router-dom";
+import { Navigate, useNavigate, useParams } from "react-router-dom";
 import {
   Archive,
   ChevronLeft,
@@ -8,13 +8,16 @@ import {
   Lock,
   RotateCcw,
 } from "lucide-react";
-import { computeTaxTotals, formatMoneyCents, formatQuantity, unitShortLabel } from "../domain/money";
+import { formatMoneyCents, formatQuantity, taxLabelForCountry, unitShortLabel } from "../domain/money";
 import {
   displayQuoteTitle,
-  lineTotalCents,
-  quoteTotalCents,
-  roomTotalCents,
+  frozenCustomerQuote,
+  frozenQuoteError,
+  frozenTotalLabel,
+  isFrozenStatus,
+  customerLineCents,
 } from "../domain/quote-logic";
+import type { CustomerQuotePayload } from "../types/models";
 import { shareOrDownloadPdf } from "../domain/share";
 import { useVelaStore } from "../store/use-vela-store";
 
@@ -36,11 +39,26 @@ export function QuoteDetailScreen() {
     );
   }
 
+  if (!isFrozenStatus(quote.status)) return <Navigate to={`/draft/${quote.localId}`} replace />;
   const currentQuote = quote;
-  const currency = contractor?.currencyCode ?? "USD";
-  const subtotal = quoteTotalCents(currentQuote.lineItems);
-  const totals = computeTaxTotals(subtotal, contractor?.vatPercent ?? 0);
-  const customerLines = currentQuote.lineItems.filter((l) => l.optionRole !== "alt");
+  const blocked = frozenQuoteError(quote);
+  const snapshot = frozenCustomerQuote(quote);
+  const customer = snapshot ?? currentQuote;
+  const customerLines = snapshot?.lineItems ?? currentQuote.lineItems
+    .filter((line) => line.optionRole !== "alt")
+    .map((line) => ({
+      ...line,
+      roomName: currentQuote.rooms.find((room) => room.id === line.roomId)?.name ?? null,
+    }));
+  const sections = new Map<string | null, CustomerQuotePayload["lineItems"]>();
+  for (const line of customerLines) {
+    const group = sections.get(line.roomName) ?? [];
+    group.push(line);
+    sections.set(line.roomName, group);
+  }
+  function amount(cents: number) {
+    return snapshot ? formatMoneyCents(cents, snapshot.currencyCode) : (cents / 100).toFixed(2);
+  }
 
   async function handleCopyLink() {
     if (!currentQuote.approvalUrl) {
@@ -75,7 +93,7 @@ export function QuoteDetailScreen() {
             {displayQuoteTitle(currentQuote)}
           </div>
           <div className="truncate text-xs text-vela-muted">
-            {currentQuote.jobTitle || currentQuote.customerPhone || "Sent quote"}
+            {customer.jobTitle || customer.customerPhone || "Sent quote"}
           </div>
         </div>
         <div className="w-11" />
@@ -83,7 +101,7 @@ export function QuoteDetailScreen() {
 
       <main className="flex-1 space-y-4 px-4 pt-2">
         {/* Status lock banner */}
-        <div className="flex items-center justify-between rounded-card border border-vela-border bg-vela-card px-4 py-3">
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-card border border-vela-border bg-vela-card px-4 py-3">
           <div className="flex items-center gap-2.5">
             <Lock className="h-4 w-4 text-vela-muted" />
             <div>
@@ -91,85 +109,69 @@ export function QuoteDetailScreen() {
                 {currentQuote.status}
               </div>
               <div className="text-xs text-vela-muted">
-                Snapshot locked — duplicate to create a revised quote
+                {snapshot ? "Duplicate to revise" : "Original terms unavailable"}
               </div>
             </div>
           </div>
-          <span className="text-lg font-extrabold text-white tabular-nums">
-            {formatMoneyCents(totals.totalCents, currency)}
-          </span>
+          <div className="text-right">
+            <div className="text-lg font-extrabold text-white tabular-nums">{frozenTotalLabel(currentQuote)}</div>
+            {snapshot?.vatPercent != null && snapshot.vatPercent > 0 && (
+              <div className="text-xs text-vela-muted">
+                Includes {snapshot.vatPercent}% {taxLabelForCountry(snapshot.countryCode)}
+              </div>
+            )}
+          </div>
         </div>
 
         {/* Lines */}
         <div className="space-y-2">
-          {currentQuote.rooms.length > 0 ? (
-            currentQuote.rooms.map((room) => {
-              const lines = customerLines.filter((l) => l.roomId === room.id);
-              if (lines.length === 0) return null;
-              return (
-                <div key={room.id} className="space-y-2 pt-2">
-                  <div className="flex justify-between px-1 text-xs font-semibold uppercase tracking-wider text-vela-muted">
-                    <span>{room.name}</span>
-                    <span className="tabular-nums">
-                      {formatMoneyCents(roomTotalCents(customerLines, room.id), currency)}
-                    </span>
-                  </div>
-                  {lines.map((line) => (
-                    <div
-                      key={line.clientId}
-                      className="flex items-center justify-between rounded-card border border-vela-border bg-vela-card px-4 py-3.5"
-                    >
-                      <div>
-                        <div className="text-[15px] font-semibold text-white">{line.name}</div>
-                        <div className="text-xs text-vela-muted tabular-nums">
-                          {formatQuantity(line.quantity)} {unitShortLabel(line.unit)} ×{" "}
-                          {line.unitPriceCents
-                            ? formatMoneyCents(line.unitPriceCents, currency)
-                            : "TBD"}
-                        </div>
-                      </div>
-                      <span className="text-[15px] font-bold text-white tabular-nums">
-                        {line.unitPriceCents
-                          ? formatMoneyCents(lineTotalCents(line), currency)
-                          : "TBD"}
-                      </span>
+          {Array.from(sections, ([room, lines], index) => (
+            <div key={index} className="space-y-2 pt-2">
+              {room && (
+                <div className="flex justify-between px-1 text-xs font-semibold uppercase tracking-wider text-vela-muted">
+                  <span>{room}</span>
+                  <span className="tabular-nums">
+                    {amount(lines.reduce((sum, line) => sum + customerLineCents(line, snapshot), 0))}
+                  </span>
+                </div>
+              )}
+              {lines.map((line, position) => (
+                <div
+                  key={position}
+                  className="flex items-center justify-between rounded-card border border-vela-border bg-vela-card px-4 py-3.5"
+                >
+                  <div>
+                    <div className="text-[15px] font-semibold text-white">{line.name}</div>
+                    <div className="text-xs text-vela-muted tabular-nums">
+                      {formatQuantity(line.quantity)} {unitShortLabel(line.unit)} ×{" "}
+                      {line.unitPriceCents ? amount(line.unitPriceCents) : "TBD"}
                     </div>
-                  ))}
-                </div>
-              );
-            })
-          ) : (
-            customerLines.map((line) => (
-              <div
-                key={line.clientId}
-                className="flex items-center justify-between rounded-card border border-vela-border bg-vela-card px-4 py-3.5"
-              >
-                <div>
-                  <div className="text-[15px] font-semibold text-white">{line.name}</div>
-                  <div className="text-xs text-vela-muted tabular-nums">
-                    {formatQuantity(line.quantity)} {unitShortLabel(line.unit)} ×{" "}
-                    {line.unitPriceCents
-                      ? formatMoneyCents(line.unitPriceCents, currency)
-                      : "TBD"}
                   </div>
+                  <span className="text-[15px] font-bold text-white tabular-nums">
+                    {line.unitPriceCents ? amount(customerLineCents(line, snapshot)) : "TBD"}
+                  </span>
                 </div>
-                <span className="text-[15px] font-bold text-white tabular-nums">
-                  {line.unitPriceCents
-                    ? formatMoneyCents(lineTotalCents(line), currency)
-                    : "TBD"}
-                </span>
-              </div>
-            ))
-          )}
+              ))}
+            </div>
+          ))}
         </div>
 
         {/* Assumptions / Private note */}
-        {currentQuote.clientSentence && (
+        {customer.clientSentence && (
           <div className="rounded-card border border-vela-border bg-vela-surface p-4">
             <div className="text-[11px] font-semibold uppercase tracking-wider text-vela-muted">
               Assumptions (shown on quote)
             </div>
-            <p className="mt-1 text-sm text-white">{currentQuote.clientSentence}</p>
+            <p className="mt-1 text-sm text-white">{customer.clientSentence}</p>
+          </div>
+        )}
+
+        {customer.exclusions && (
+          <div className="rounded-card border border-vela-border bg-vela-surface p-4">
+            <div className="text-[11px] font-semibold uppercase tracking-wider text-vela-muted">
+              Not included
+            </div>
+            <p className="mt-1 text-sm text-white">{customer.exclusions}</p>
           </div>
         )}
 
@@ -183,23 +185,33 @@ export function QuoteDetailScreen() {
         )}
 
         {/* Actions */}
+        {blocked && (
+          <p className="text-sm text-vela-warning">
+            {blocked}
+          </p>
+        )}
         <div className="grid grid-cols-2 gap-3 pt-2">
-          <button
-            type="button"
-            onClick={() => void handleSharePdf()}
-            className="flex min-h-[50px] items-center justify-center gap-2 rounded-2xl bg-vela-accent text-sm font-semibold text-black"
-          >
-            <FileDown className="h-4 w-4" />
-            Share PDF
-          </button>
-          <button
-            type="button"
-            onClick={() => void handleCopyLink()}
-            className="flex min-h-[50px] items-center justify-center gap-2 rounded-2xl border border-vela-border bg-vela-card text-sm font-semibold text-white"
-          >
-            <Link2 className="h-4 w-4 text-vela-muted" />
-            Copy link
-          </button>
+          {!blocked && (
+            <>
+              <button
+                type="button"
+                onClick={() => void handleSharePdf()}
+                className="flex min-h-[50px] items-center justify-center gap-2 rounded-2xl bg-vela-accent text-sm font-semibold text-black"
+              >
+                <FileDown className="h-4 w-4" />
+                Share PDF
+              </button>
+              <button
+                type="button"
+                disabled={!currentQuote.approvalUrl}
+                onClick={() => void handleCopyLink()}
+                className="flex min-h-[50px] items-center justify-center gap-2 rounded-2xl border border-vela-border bg-vela-card text-sm font-semibold text-white disabled:opacity-50"
+              >
+                <Link2 className="h-4 w-4 text-vela-muted" />
+                {currentQuote.approvalUrl ? "Copy link" : "Link unavailable"}
+              </button>
+            </>
+          )}
           <button
             type="button"
             onClick={async () => {

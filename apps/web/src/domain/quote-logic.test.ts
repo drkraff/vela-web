@@ -4,16 +4,22 @@ import {
   computeTaxTotals,
   formatMoneyCents,
   parseMoneyInputToCents,
+  parseTaxRate,
 } from "./money";
 import {
   buildDuplicateDraft,
   computeLocalStats,
   confidenceTier,
+  countUnpricedLines,
   displayQuoteSubtitle,
   displayQuoteTitle,
+  frozenCustomerQuote,
+  frozenQuoteError,
+  frozenTotalLabel,
   needsFollowUp,
   previewPastedRates,
   provenanceCaption,
+  quoteShareError,
   quoteTotalCents,
   toCustomerQuotePayload,
 } from "./quote-logic";
@@ -91,6 +97,26 @@ function sampleQuote(overrides: Partial<Quote> = {}): Quote {
 }
 
 describe("money and markup math", () => {
+  it("preserves fractional rates and refuses invalid settings", () => {
+    for (const rate of ["0", "8.25", "8.875", "100"]) expect(parseTaxRate(rate)).toBe(Number(rate));
+    for (const rate of ["", " ", "-1", "101", "8.1234", "abc", "1e1"]) expect(parseTaxRate(rate)).toBeNull();
+    expect(computeTaxTotals(100000, parseTaxRate("8.25"))).toMatchObject({ taxCents: 8250, totalCents: 108250 });
+  });
+
+  it("rounds each line half up before taxing the selected subtotal once", () => {
+    const line = sampleLine({ quantity: 0.69, unitPriceCents: 1150 });
+    expect(quoteTotalCents([line, line, sampleLine({ optionRole: "alt" })])).toBe(1588);
+    expect(computeTaxTotals(10250, 8.2)).toMatchObject({ taxCents: 841, totalCents: 11091 });
+  });
+
+  it("blocks sharing when the taxed total exceeds the server limit", () => {
+    const quote = sampleQuote({ lineItems: [sampleLine({ unitPriceCents: 2147483647 })] });
+    const profile = { ...contractor, vatPercent: 8.25 };
+    expect(() => buildFollowUpMessage(quote, profile, null)).toThrow(/total/i);
+    const customerQuote = toCustomerQuotePayload(quote, profile);
+    expect(frozenQuoteError({ ...quote, customerQuote, status: "sent" })).toMatch(/total/i);
+  });
+
   it("formats USD and ILS integer cents cleanly", () => {
     expect(formatMoneyCents(89400, "USD")).toBe("$894.00");
     expect(formatMoneyCents(12550, "ILS")).toBe("₪125.50");
@@ -115,6 +141,27 @@ describe("money and markup math", () => {
 });
 
 describe("quote logic invariants", () => {
+  it("requires at least one selected item and ignores alternate prices", () => {
+    const alt = sampleLine({ optionRole: "alt", unitPriceCents: null });
+    expect(quoteShareError([])).toMatch(/at least one item/);
+    expect(quoteShareError([alt])).toMatch(/at least one item/);
+    expect(countUnpricedLines([alt])).toBe(0);
+    for (const unitPriceCents of [1, 2147483647]) {
+      const base = sampleLine({ optionRole: "base", unitPriceCents });
+      expect(quoteShareError([base, alt])).toBeNull();
+      expect(countUnpricedLines([base, alt])).toBe(0);
+    }
+  });
+
+  it.each([null, 0, -1, NaN, Infinity, 1.5, 2147483648])(
+    "blocks a selected line priced at %s cents even if other lines are priced",
+    (unitPriceCents) => {
+      const lines = [sampleLine(), sampleLine({ optionRole: "base", unitPriceCents })];
+      expect(quoteShareError(lines)).toMatch(/positive price/);
+      expect(countUnpricedLines(lines)).toBe(1);
+    },
+  );
+
   it("maps confidence thresholds into plain tiers", () => {
     expect(confidenceTier(0.9)).toBe("clean");
     expect(confidenceTier(0.75)).toBe("review");
@@ -152,14 +199,69 @@ describe("quote logic invariants", () => {
   });
 
   it("duplicates a frozen quote into an unlocked local draft without photos", () => {
-    const sent = sampleQuote({ status: "sent", sentAt: "2026-10-01T00:00:00.000Z" });
+    const sent = sampleQuote({
+      status: "sent",
+      sentAt: "2026-10-01T00:00:00.000Z",
+      customerQuote: toCustomerQuotePayload(sampleQuote(), contractor),
+    });
     const copy = buildDuplicateDraft(sent);
     expect(copy.status).toBe("draft_local");
     expect(copy.serverId).toBeNull();
     expect(copy.sentAt).toBeNull();
     expect(copy.photos).toHaveLength(0);
+    expect(copy.customerQuote).toBeNull();
     expect(copy.customerName).toBe("Maria Alvarez");
     expect(copy.jobTitle).toBe("Kitchen + bath rough-in");
+  });
+
+  it("uses the sent recipient and tax for the quote list, detail and follow-up destinations", () => {
+    const original = toCustomerQuotePayload(sampleQuote(), { ...contractor, vatPercent: 8.25 });
+    const quote = sampleQuote({
+      status: "sent",
+      customerQuote: original,
+      customerName: "Changed name",
+      customerPhone: null,
+      jobTitle: "Changed job",
+      totalCents: 90000,
+    });
+    expect(displayQuoteTitle(quote)).toBe("Maria Alvarez");
+    expect(displayQuoteSubtitle(quote)).toBe("Kitchen + bath rough-in");
+    expect(frozenTotalLabel(quote)).toBe("$259.80");
+    expect(frozenQuoteError(quote)).toBeNull();
+    const saved = frozenCustomerQuote(quote)!;
+    expect(buildSmsHref(saved.customerPhone, "Hi")).toContain("sms:5550132044");
+    expect(buildWhatsAppHref(saved.customerPhone, "Hi", saved.countryCode))
+      .toBe("https://wa.me/15550132044?text=Hi");
+    const draft: Quote = { ...quote, status: "draft_local" };
+    expect(frozenCustomerQuote(draft)).toBeNull();
+    expect(toCustomerQuotePayload(draft, contractor).customerName).toBe("Changed name");
+  });
+
+  it("preserves history without guessing a missing currency or tax and rejects inconsistent snapshots", () => {
+    const quote = sampleQuote({ status: "approved" });
+    const original = toCustomerQuotePayload(sampleQuote(), contractor);
+    expect(displayQuoteTitle(quote)).toBe("Maria Alvarez");
+    expect(frozenTotalLabel(quote)).toBe("Subtotal 240.00");
+    expect(frozenQuoteError(quote)).toMatch(/unavailable/);
+    for (const customerQuote of [
+      { ...original, totalCents: 24001 },
+      { ...original, vatPercent: null },
+      { ...original, lineItems: [] },
+      { ...original, lineItems: [{ ...original.lineItems[0]!, quantity: 0 }] },
+    ]) {
+      expect(() => toCustomerQuotePayload({ ...quote, customerQuote }, contractor)).toThrow();
+    }
+  });
+
+  it("keeps the original customer allowlist when loading stored snapshots", () => {
+    const original = toCustomerQuotePayload(sampleQuote(), contractor);
+    const customerQuote = {
+      ...original,
+      privateNote: "Internal",
+      lineItems: original.lineItems.map((line) => ({ ...line, privateNote: "Internal" })),
+    };
+    const quote = sampleQuote({ status: "sent", customerQuote });
+    expect(toCustomerQuotePayload(quote, null)).toEqual(original);
   });
 
   it("flags follow-up after 3 days and computes local stats", () => {

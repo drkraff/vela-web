@@ -98,6 +98,26 @@ export interface QuoteLineItem {
   roomId: string | null;
 }
 
+export interface CustomerQuotePayload {
+  rounding?: "half-up";
+  customerPhone: string | null;
+  customerName: string | null;
+  jobTitle: string | null;
+  totalCents: number;
+  clientSentence: string | null;
+  exclusions: string | null;
+  currencyCode: CurrencyCode;
+  vatPercent: number | null;
+  countryCode: CountryCode | null;
+  lineItems: Array<{
+    name: string;
+    quantity: number;
+    unitPriceCents: number | null;
+    unit: string | null;
+    roomName: string | null;
+  }>;
+}
+
 export interface Quote {
   /** Local primary key (UUID). Matches serverId once synced when created from server, or linked via serverId. */
   localId: string;
@@ -120,6 +140,7 @@ export interface Quote {
   rooms: QuoteRoom[];
   lineItems: QuoteLineItem[];
   photos: QuotePhoto[];
+  customerQuote?: CustomerQuotePayload | null;
   failureStage?: "asr" | "mapping" | "timeout" | null;
   /** Local-only fields (matching mobile Watermelon columns) */
   approvalUrl?: string | null;

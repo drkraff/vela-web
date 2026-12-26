@@ -10,6 +10,7 @@ import {
 import { QUOTE_MONEY_FROZEN_ERROR } from "./statuses.js";
 import {
   DELETE_LINE_ITEMS_SQL,
+  SELECT_LINE_ITEMS_SQL,
   SELECT_QUOTE_FOR_UPDATE_SQL,
 } from "./quote-write.js";
 import { createQuotesRouter, type QuotesRouteQuery } from "../routes/quotes-router.js";
@@ -136,7 +137,10 @@ describe("PUT /quotes maps a lifecycle rejection to 409", () => {
 
   it("keeps an unexpected write failure as 500", async () => {
     const query: QuotesRouteQuery = async (sql) => {
-      if (sql === SELECT_QUOTE_FOR_UPDATE_SQL) return { rows: [draftRow()] };
+      if (sql === SELECT_QUOTE_FOR_UPDATE_SQL) return { rows: [{ ...draftRow(), total_cents: 2500 }] };
+      if (sql === SELECT_LINE_ITEMS_SQL) {
+        return { rows: [{ name: "Faucet", quantity: 1, unit_price_cents: 2500, option_role: null }] };
+      }
       if (sql.startsWith("UPDATE quotes")) throw new Error("disk full");
       return { rows: [] };
     };

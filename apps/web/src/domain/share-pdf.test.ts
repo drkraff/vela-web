@@ -1,11 +1,15 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   buildCustomerQuotePdf,
   buildCustomerQuotePdfDoc,
+  buildFollowUpMessage,
   buildPdfFilename,
+  buildQuoteShareMessage,
   computeQuoteReference,
+  shareOrDownloadPdf,
 } from "./share";
 import { DEFAULT_PDF_SETTINGS, type PdfSettings } from "./pdf-settings";
+import { toCustomerQuotePayload } from "./quote-logic";
 import { containsHebrew, reorderBidiLine } from "./pdf-hebrew";
 import type { ContractorProfile, Quote, QuoteLineItem } from "../types/models";
 
@@ -57,8 +61,8 @@ function makeLine(overrides: Partial<QuoteLineItem> = {}): QuoteLineItem {
   };
 }
 
-function makeQuote(overrides: Partial<Quote> = {}): Quote {
-  return {
+function makeQuote(overrides: Partial<Quote> = {}, profile = usContractor): Quote {
+  const quote: Quote = {
     localId: "abc12345-local-id",
     serverId: "9f8e7d6c-server-id",
     clientKey: "ck-1",
@@ -91,7 +95,191 @@ function makeQuote(overrides: Partial<Quote> = {}): Quote {
     ],
     ...overrides,
   };
+  if (quote.status === "sent" && !("customerQuote" in overrides)) {
+    quote.customerQuote = toCustomerQuotePayload({ ...quote, status: "draft_local" }, profile);
+  }
+  return quote;
 }
+
+describe("customer sharing", () => {
+  it("keeps half-cent lines, rooms, taxes and messages on the same issued version", async () => {
+    for (const [quantity, unitPriceCents, vatPercent, subtotal, tax, total] of [
+      [0.69, 1150, 0, "$7.94", "", "$7.94"],
+      [1, 10250, 8.2, "$102.50", "$8.41", "$110.91"],
+      [1, 100000, 8.25, "$1,000.00", "$82.50", "$1,082.50"],
+    ] as const) {
+      const quote = makeQuote({ lineItems: [makeLine({ quantity, unitPriceCents })] }, { ...usContractor, vatPercent });
+      const pdf = await buildCustomerQuotePdfDoc(quote, ilContractor, null, DEFAULT_PDF_SETTINGS);
+      expect(pdf.renderedText.filter(text => text.includes(subtotal)).length).toBeGreaterThanOrEqual(2);
+      if (quantity === 0.69) expect(pdf.renderedText.join(" ")).not.toContain("$7.93");
+      if (tax) expect(pdf.renderedText).toContain(tax);
+      expect(pdf.renderedText).toContain(total);
+      expect(buildQuoteShareMessage(quote, ilContractor, null)).toContain(total);
+      expect(buildFollowUpMessage(quote, ilContractor, null)).toContain(total);
+    }
+  });
+
+  it("preserves an older issued line and blocks reshare when old PDF and approval tax disagree", async () => {
+    const old = makeQuote({ lineItems: [makeLine({ quantity: 0.69, unitPriceCents: 1150 })] });
+    delete old.customerQuote!.rounding;
+    old.customerQuote!.totalCents = 793;
+    expect(buildFollowUpMessage(old, ilContractor, null)).toContain("$7.93");
+    const pdf = await buildCustomerQuotePdfDoc(old, ilContractor, null, DEFAULT_PDF_SETTINGS);
+    expect(pdf.renderedText).toContain("$7.93");
+    expect(pdf.renderedText).not.toContain("$7.94");
+    const ambiguous = makeQuote({ lineItems: [makeLine({ unitPriceCents: 10250 })] }, { ...usContractor, vatPercent: 8.2 });
+    delete ambiguous.customerQuote!.rounding;
+    expect(() => buildFollowUpMessage(ambiguous, ilContractor, null)).toThrow(/duplicate/i);
+    await expect(buildCustomerQuotePdfDoc(ambiguous, ilContractor, null)).rejects.toThrow(/duplicate/i);
+  });
+
+  function installation(valvePrice: number | null) {
+    return makeQuote({
+      status: "draft_local",
+      sentAt: null,
+      totalCents: 83000,
+      lineItems: [
+        makeLine({ name: "Installation", unit: "job", unitPriceCents: 83000 }),
+        makeLine({
+          id: "v", clientId: "v", name: "Valves", quantity: 2, unitPriceCents: valvePrice,
+          optionGroupId: "g1", optionRole: "base",
+        }),
+        makeLine({
+          id: "alt", clientId: "alt", name: "Premium valves", unitPriceCents: null,
+          optionGroupId: "g1", optionRole: "alt",
+        }),
+      ],
+    });
+  }
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("keeps the sent recipient, work and taxed USD total after the profile and local fields change", async () => {
+    const original = makeQuote({}, { ...usContractor, vatPercent: 8.25 });
+    const quote = {
+      ...original,
+      customerName: "Changed Customer",
+      customerPhone: "5550001000",
+      jobTitle: "Changed Title",
+      clientSentence: "Changed Scope",
+      exclusions: "Changed Exclusions",
+      lineItems: [makeLine({ name: "Changed Item", unitPriceCents: null })],
+      totalCents: 0,
+    };
+    const pdf = await buildCustomerQuotePdfDoc(quote, ilContractor, null, DEFAULT_PDF_SETTINGS);
+    const text = pdf.renderedText.join("\n");
+    expect(pdf.filename).toBe("jordan-miller.pdf");
+    expect(pdf.format).toBe("letter");
+    for (const expected of ["Jordan Miller", "(555) 010-9988", "Water heater replacement",
+      "Includes haul-away", "Permit fees", "$1,450.00", "$119.63", "$1,569.63"]) {
+      expect(text).toContain(expected);
+    }
+    expect(text).not.toMatch(/Changed|5550001000|₪/);
+    for (const message of [buildQuoteShareMessage, buildFollowUpMessage]) {
+      const body = message(quote, ilContractor, null);
+      expect(body).toContain("Hi Jordan");
+      expect(body).toContain("Main bathroom & water heater upgrade");
+      expect(body).toContain("$1,569.63");
+    }
+    const share = vi.fn();
+    vi.stubGlobal("navigator", { canShare: () => true, share });
+    await shareOrDownloadPdf(quote, ilContractor, null);
+    expect(share).toHaveBeenCalledWith(expect.objectContaining({
+      title: "Main bathroom & water heater upgrade",
+      text: expect.stringContaining("$1,569.63"),
+    }));
+  });
+
+  it("blocks PDF and messages without the original version or with missing snapshot prices", async () => {
+    const share = vi.fn();
+    vi.stubGlobal("navigator", { canShare: () => true, share });
+    const missing = makeQuote({ customerQuote: null });
+    const incomplete = makeQuote({ lineItems: [makeLine({ unitPriceCents: null })] });
+    incomplete.lineItems = [makeLine()];
+    for (const quote of [missing, incomplete]) {
+      expect(() => buildQuoteShareMessage(quote, usContractor, null)).toThrow();
+      expect(() => buildFollowUpMessage(quote, usContractor, null)).toThrow();
+      await expect(buildCustomerQuotePdf(quote, usContractor, null)).rejects.toThrow();
+      await expect(shareOrDownloadPdf(quote, usContractor, null)).rejects.toThrow();
+    }
+    expect(share).not.toHaveBeenCalled();
+  });
+
+  it("blocks the partial $830 quote before generating a PDF, message or browser action", async () => {
+    const quote = installation(null);
+    const snapshot = structuredClone(quote);
+    const link = "https://vela.example/q/test";
+    const canShare = vi.fn(() => true);
+    const share = vi.fn();
+    const createUrl = vi.spyOn(URL, "createObjectURL");
+    const check = vi.fn(async () => {});
+    vi.stubGlobal("navigator", { canShare, share });
+    expect(() => buildQuoteShareMessage(quote, usContractor, link)).toThrow(/positive price/);
+    expect(() => buildFollowUpMessage(quote, usContractor, link)).toThrow(/positive price/);
+    await expect(buildCustomerQuotePdfDoc(quote, usContractor, link)).rejects.toThrow(/positive price/);
+    await expect(buildCustomerQuotePdf(quote, usContractor, link)).rejects.toThrow(/positive price/);
+    await expect(shareOrDownloadPdf(quote, usContractor, link, undefined, check))
+      .rejects.toThrow(/positive price/);
+    expect(check).not.toHaveBeenCalled();
+    expect(canShare).not.toHaveBeenCalled();
+    expect(share).not.toHaveBeenCalled();
+    expect(createUrl).not.toHaveBeenCalled();
+    expect(quote).toEqual(snapshot);
+  });
+
+  it("shows $900 after pricing two valves at $35, excluding the unpriced alternate", async () => {
+    const quote = installation(3500);
+    const result = await buildCustomerQuotePdfDoc(quote, usContractor, null, DEFAULT_PDF_SETTINGS);
+    const text = result.renderedText.join("\n");
+    expect(text).toContain("$900.00");
+    expect(text).toContain("Valves");
+    expect(text).not.toContain("Premium valves");
+    expect(text).not.toContain("TBD");
+    expect(buildQuoteShareMessage(quote, usContractor, null)).toContain("$900.00");
+    expect(buildFollowUpMessage(quote, usContractor, null)).toContain("$900.00");
+    const share = vi.fn();
+    vi.stubGlobal("navigator", { canShare: () => true, share });
+    await expect(shareOrDownloadPdf(quote, usContractor, null)).resolves.toBe("shared");
+    expect(share).toHaveBeenCalledWith(expect.objectContaining({
+      text: expect.stringContaining("$900.00"),
+      files: [expect.any(File)],
+    }));
+  });
+
+  it("downloads a completed PDF after the final check when native sharing is unavailable", async () => {
+    vi.useFakeTimers();
+    const anchor = { click: vi.fn(), remove: vi.fn(), href: "", download: "" };
+    vi.stubGlobal("navigator", {});
+    vi.stubGlobal("document", { createElement: () => anchor, body: { appendChild: vi.fn() } });
+    vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:estimate");
+    const revoke = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+    const check = vi.fn(async () => { expect(anchor.click).not.toHaveBeenCalled(); });
+    await expect(shareOrDownloadPdf(installation(3500), usContractor, null, undefined, check))
+      .resolves.toBe("downloaded");
+    expect(check).toHaveBeenCalledOnce();
+    expect(anchor.href).toBe("blob:estimate");
+    expect(anchor.download).toMatch(/\.pdf$/);
+    expect(anchor.click).toHaveBeenCalledOnce();
+    vi.runAllTimers();
+    expect(revoke).toHaveBeenCalledWith("blob:estimate");
+  });
+
+  it.each([true, false])("stops a stale PDF before handoff (native sharing: %s)", async (native) => {
+    const share = vi.fn();
+    vi.stubGlobal("navigator", { canShare: () => native, share });
+    const createUrl = vi.spyOn(URL, "createObjectURL");
+    const check = vi.fn(async () => { throw new Error("Quote changed"); });
+    await expect(shareOrDownloadPdf(installation(3500), usContractor, null, undefined, check))
+      .rejects.toThrow("Quote changed");
+    expect(check).toHaveBeenCalledOnce();
+    expect(share).not.toHaveBeenCalled();
+    expect(createUrl).not.toHaveBeenCalled();
+  });
+});
 
 describe("quote PDF v1 generation", () => {
   it("builds a deterministic US Letter Light PDF with trust header, dates, and closing block", async () => {
@@ -187,7 +375,7 @@ describe("quote PDF v1 generation", () => {
       ],
       clientSentence: "כולל התקנה תקנית והפעלה.",
       exclusions: "לא כולל עבודות גבס.",
-    });
+    }, ilContractor);
 
     const settings: PdfSettings = {
       ...DEFAULT_PDF_SETTINGS,
@@ -222,7 +410,7 @@ describe("quote PDF v1 generation", () => {
   it("shows Osek Patur tax status label when IL VAT is 0%", async () => {
     const osekContractor: ContractorProfile = { ...ilContractor, vatPercent: 0 };
     const result = await buildCustomerQuotePdfDoc(
-      makeQuote({ customerName: "Yossi Levi" }),
+      makeQuote({ customerName: "Yossi Levi" }, osekContractor),
       osekContractor,
       null,
       {
@@ -237,7 +425,7 @@ describe("quote PDF v1 generation", () => {
     expect(joined).not.toContain("VAT (18%)");
   });
 
-  it("annotates TBD items honestly on hero and summary totals", async () => {
+  it("rejects a PDF when multiple selected items still need prices", async () => {
     const quote = makeQuote({
       lineItems: [
         makeLine({ id: "l1", name: "Outlet swap", unitPriceCents: 15000 }),
@@ -245,10 +433,8 @@ describe("quote PDF v1 generation", () => {
         makeLine({ id: "l3", name: "Surge protector", unitPriceCents: null }),
       ],
     });
-    const result = await buildCustomerQuotePdfDoc(quote, usContractor, null, DEFAULT_PDF_SETTINGS);
-    const joined = result.renderedText.join("\n");
-    expect(joined).toContain("Excludes 2 TBD items");
-    expect(joined).toContain("TBD");
+    await expect(buildCustomerQuotePdfDoc(quote, usContractor, null, DEFAULT_PDF_SETTINGS))
+      .rejects.toThrow(/positive price/);
   });
 
   it("paginates very long scope/exclusions text across multiple pages", async () => {

@@ -32,6 +32,13 @@ test("labour 100 matches the shekel fixture when the saved rate is 1500 cents", 
   assert.equal(draft.lineItems[0]?.priceSource, "spoken");
 });
 
+const hourlyLabor = {
+  id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+  name: "Labor",
+  unit: "hour",
+  unitPriceCents: 7500,
+};
+
 test("labour 100 stays $100 on the US emulator profile when Labor is $75 an hour", async () => {
   const fixture = labour100();
   const draft = await draftSpokenQuote({
@@ -39,18 +46,28 @@ test("labour 100 stays $100 on the US emulator profile when Labor is $75 an hour
     model: fixture.model,
     currencyCode: "USD",
     hourlyRateCents: 7500,
-    catalog: [
-      {
-        id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
-        name: "Labor",
-        unit: "hour",
-        unitPriceCents: 7500,
-      },
-    ],
+    catalog: [hourlyLabor],
   });
   assert.equal(draft.text, "Labor | 1 job | $100.00 | $100.00\nSubtotal | $100.00\n");
   assert.equal(draft.totalCents, 10000);
   assert.equal(draft.lineItems.length, 1);
+  assert.equal(draft.lineItems[0]?.unit, "job");
   assert.equal(draft.lineItems[0]?.unitPriceCents, 10000);
   assert.equal(draft.lineItems[0]?.priceSource, "spoken");
+});
+
+test("an explicit hourly rate still multiplies the spoken hours with the same catalog", async () => {
+  const draft = await draftSpokenQuote({
+    transcript: "labour 100 per hour, 3 hours",
+    model: labour100().model,
+    currencyCode: "USD",
+    hourlyRateCents: 7500,
+    catalog: [hourlyLabor],
+  });
+  assert.equal(draft.lineItems.length, 1);
+  assert.equal(draft.lineItems[0]?.unit, "hour");
+  assert.equal(draft.lineItems[0]?.quantity, 3);
+  assert.equal(draft.lineItems[0]?.unitPriceCents, 10000);
+  assert.equal(draft.lineItems[0]?.priceSource, "spoken");
+  assert.equal(draft.totalCents, 30000);
 });

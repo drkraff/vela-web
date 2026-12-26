@@ -4,6 +4,7 @@ import {
   APPROVAL_UPDATED_MESSAGE,
   MARK_QUOTE_APPROVED_SQL,
   MARK_QUOTE_DECLINED_SQL,
+  SELECT_APPROVAL_FOR_UPDATE_SQL,
   SELECT_APPROVAL_LINES_SQL,
   SELECT_APPROVAL_QUOTE_SQL,
   SELECT_APPROVAL_SQL,
@@ -16,6 +17,7 @@ import {
   renderUpdatedPage,
 } from "./approval-page.js";
 import { generateApprovalToken, hashApprovalToken } from "./approval-token.js";
+import { approvalSeenMoney } from "./customer-payload.js";
 import type { SnapshotQueryFn } from "./quote-snapshot.js";
 
 const QUOTE_ID = "11111111-1111-4111-8111-111111111111";
@@ -141,6 +143,12 @@ function liveRowsForCompare(row: Stored, sql: string): { rows: unknown[] } {
       rows: [{
         customer_phone: issued?.customerPhone ?? null,
         customer_name: issued?.customerName ?? null,
+        job_title: issued?.jobTitle ?? null,
+        currency_code: issued?.currencyCode,
+        vat_percent: issued?.vatPercent,
+        country_code: issued?.countryCode,
+        display_name: row.contractor_display_name,
+        trade: row.contractor_trade,
         total_cents: issued?.totalCents ?? 0,
         client_sentence: issued?.clientSentence ?? null,
         exclusions: issued?.exclusions ?? null,
@@ -248,6 +256,7 @@ describe("approval page rendering", () => {
     assert.equal(result.html.toLowerCase().includes("<script"), false);
     assert.equal(result.html.includes(SECRET), false);
     assert.equal(result.html.includes(PHONE), false);
+    assert.equal(result.html.match(/name="seen" value="[0-9a-f]{64}"/g)?.length, 2);
     assert.equal(result.html.includes("$999.99"), false);
     assert.equal(result.html.includes("$0.00"), false);
     assert.match(result.html, /\$250\.00/);
@@ -362,11 +371,13 @@ describe("approval page rendering", () => {
 describe("decideApproval", () => {
   it("records the first approval timestamp and ignores a later decline or second tap", async () => {
     const token = generateApprovalToken();
+    const issuedPayload = payload({ clientSentence: null, lineItems: payload().lineItems });
+    const seen = approvalSeenMoney(issuedPayload);
     const db = createApprovalDb({
       tokenHash: hashApprovalToken(token),
       expires_at: FUTURE,
       quote_id: QUOTE_ID,
-      payload: payload({ clientSentence: null, lineItems: payload().lineItems }),
+      payload: issuedPayload,
       contractor_display_name: "Sam",
       contractor_trade: "hvac",
       status: "sent",
@@ -374,7 +385,7 @@ describe("decideApproval", () => {
       declined_at: null,
     });
 
-    const approved = await decideApproval(db.queryFn, token, "approve", NOW);
+    const approved = await decideApproval(db.queryFn, token, "approve", NOW, seen);
     assert.equal(approved.kind, "approved");
     if (approved.kind !== "approved") return;
     assert.equal(approved.decidedAt, "4 Oct 2026, 23:04 UTC");
@@ -403,18 +414,20 @@ describe("decideApproval", () => {
 
   it("does not flip a decline into an approval", async () => {
     const token = generateApprovalToken();
+    const issuedPayload = payload();
+    const seen = approvalSeenMoney(issuedPayload);
     const db = createApprovalDb({
       tokenHash: hashApprovalToken(token),
       expires_at: FUTURE,
       quote_id: QUOTE_ID,
-      payload: payload(),
+      payload: issuedPayload,
       contractor_display_name: "Sam",
       contractor_trade: "electrical",
       status: "sent",
       approved_at: null,
       declined_at: null,
     });
-    const declined = await decideApproval(db.queryFn, token, "decline", NOW);
+    const declined = await decideApproval(db.queryFn, token, "decline", NOW, seen);
     assert.equal(declined.kind, "declined");
     const again = await decideApproval(
       db.queryFn,
@@ -442,11 +455,13 @@ describe("decideApproval", () => {
 
   it("returns 409 for a repeat POST and 200 for GET, without changing the decision", async () => {
     const token = generateApprovalToken();
+    const issuedPayload = payload();
+    const seen = approvalSeenMoney(issuedPayload);
     const db = createApprovalDb({
       tokenHash: hashApprovalToken(token),
       expires_at: FUTURE,
       quote_id: QUOTE_ID,
-      payload: payload(),
+      payload: issuedPayload,
       contractor_display_name: "Sam",
       contractor_trade: "electrical",
       status: "sent",
@@ -458,6 +473,7 @@ describe("decideApproval", () => {
     const decided = await approvalHttpResult({
       token,
       action: "decline",
+      seen,
       queryFn: db.queryFn,
       now: NOW,
     });
@@ -500,11 +516,13 @@ describe("decideApproval", () => {
 
   it("lets one of two overlapping taps win and shows that same decision to both", async () => {
     const token = generateApprovalToken();
+    const issuedPayload = payload();
+    const seen = approvalSeenMoney(issuedPayload);
     const db = createApprovalDb({
       tokenHash: hashApprovalToken(token),
       expires_at: FUTURE,
       quote_id: QUOTE_ID,
-      payload: payload(),
+      payload: issuedPayload,
       contractor_display_name: "Sam",
       contractor_trade: "plumbing",
       status: "sent",
@@ -528,8 +546,8 @@ describe("decideApproval", () => {
     };
 
     const [left, right] = await Promise.all([
-      decideApproval(queryFn, token, "approve", NOW),
-      decideApproval(queryFn, token, "decline", NOW),
+      decideApproval(queryFn, token, "approve", NOW, seen),
+      decideApproval(queryFn, token, "decline", NOW, seen),
     ]);
 
     assert.equal(lockedReads, 2);
@@ -561,12 +579,16 @@ describe("draft approval links", () => {
     "failed_send",
   ];
 
+  function completeDraftPayload() {
+    return payload({ lineItems: payload().lineItems.slice(0, 1), currencyCode: "USD", countryCode: "US", vatPercent: 0 });
+  }
+
   function draftDb(token: string, status: string, sentAt: Date | null = null) {
     return createApprovalDb({
       tokenHash: hashApprovalToken(token),
       expires_at: FUTURE,
       quote_id: QUOTE_ID,
-      payload: payload({ totalCents: 25000 }),
+      payload: completeDraftPayload(),
       contractor_display_name: "Sam",
       contractor_trade: "plumbing",
       status,
@@ -575,6 +597,69 @@ describe("draft approval links", () => {
       sent_at: sentAt,
     });
   }
+
+  it("requires the exact seen version on open decisions, including sent quotes", async () => {
+    for (const status of ["draft_local", "sent"]) {
+      const token = generateApprovalToken();
+      const db = draftDb(token, status);
+      const seen = approvalSeenMoney(completeDraftPayload());
+      for (const action of ["approve", "decline"] as const) {
+        for (const invalid of [undefined, "", 123, [seen, seen], "old version", "0".repeat(64)]) {
+          const result = await approvalHttpResult({
+            token, action, now: NOW, queryFn: db.queryFn, seen: invalid as string | undefined,
+          });
+          assert.equal(result.status, 409);
+          assert.ok(result.html === renderUpdatedPage());
+        }
+      }
+      assert.equal(db.row().status, status);
+      assert.ok(db.calls.every((sql) => sql.startsWith("SELECT")));
+    }
+  });
+
+  it("rechecks the token after waiting for the quote lock", async () => {
+    const token = generateApprovalToken();
+    const db = draftDb(token, "draft_local");
+    let locked = false;
+    const queryFn: SnapshotQueryFn = async (sql, params) => {
+      if (sql === SELECT_APPROVAL_FOR_UPDATE_SQL) locked = true;
+      if (locked && sql === SELECT_APPROVAL_SQL) return { rows: [] };
+      return db.queryFn(sql, params);
+    };
+    const result = await approvalHttpResult({
+      token, queryFn, action: "approve", now: NOW, seen: approvalSeenMoney(completeDraftPayload()),
+    });
+    assert.equal(result.status, 404);
+    assert.ok(result.html === renderNotFoundPage());
+    assert.equal(db.row().status, "draft_local");
+    assert.ok(db.calls.every((sql) => sql.startsWith("SELECT")));
+  });
+
+  it("blocks an unchanged total after a recipient, scope, brand or tax change", async () => {
+    for (const edit of [
+      { customer_name: "Sam" }, { customer_phone: null }, { job_title: "New job" },
+      { client_sentence: "More work" }, { exclusions: "Disposal" },
+      { currency_code: "ILS" }, { country_code: "IL" }, { vat_percent: "8.250" },
+      { display_name: "New business" }, { trade: "electrical" },
+    ]) {
+      const token = generateApprovalToken();
+      const db = draftDb(token, "draft_local");
+      const queryFn: SnapshotQueryFn = async (sql, params) => {
+        const result = await db.queryFn(sql, params);
+        if (sql !== SELECT_APPROVAL_QUOTE_SQL) return result;
+        return { rows: [{ ...(result.rows[0] as object), ...edit }] };
+      };
+      const args = { token, queryFn, now: NOW };
+      const page = await approvalHttpResult(args);
+      assert.ok(page.html === renderUpdatedPage(), Object.keys(edit)[0]);
+      for (const action of ["approve", "decline"] as const) {
+        const result = await approvalHttpResult({ ...args, action, seen: approvalSeenMoney(completeDraftPayload()) });
+        assert.equal(result.status, 409);
+        assert.ok(result.html === renderUpdatedPage());
+      }
+      assert.ok(db.calls.every((sql) => sql.startsWith("SELECT")));
+    }
+  });
 
   it("serves an issued token for drafts and other open statuses", async () => {
     assert.match(MARK_QUOTE_APPROVED_SQL, /sent_at = COALESCE\(sent_at, \$2\)/);
@@ -599,13 +684,71 @@ describe("draft approval links", () => {
     }
   });
 
+  for (const example of [
+    { reason: "a missing price", status: "draft_local", issued: payload() },
+    {
+      reason: "a zero price",
+      status: "draft_queued",
+      issued: payload({
+        lineItems: payload().lineItems.map((line) => ({ ...line, unitPriceCents: line.unitPriceCents ?? 0 })),
+      }),
+    },
+    { reason: "no items", status: "draft_local", issued: payload({ lineItems: [], totalCents: 0 }) },
+    {
+      reason: "a legacy draft with a corrected half-cent line", status: "draft_local",
+      issued: payload({ totalCents: 793, vatPercent: 0, lineItems: [
+        { name: "Labor", quantity: 0.69, unitPriceCents: 1150 },
+      ] }),
+    },
+    {
+      reason: "a legacy draft whose tax differed in the PDF", status: "draft_local",
+      issued: payload({ totalCents: 10250, vatPercent: 8.2, lineItems: [
+        { name: "Labor", quantity: 1, unitPriceCents: 10250 },
+      ] }),
+    },
+    { reason: "a price removed after issue", status: "draft_queued", issued: completeDraftPayload(), liveTotalCents: 0 },
+  ]) {
+    it(`hides the draft and blocks both decisions for ${example.reason}`, async () => {
+      const token = generateApprovalToken();
+      const db = createApprovalDb({
+        tokenHash: hashApprovalToken(token),
+        expires_at: FUTURE,
+        quote_id: QUOTE_ID,
+        payload: example.issued,
+        contractor_display_name: "Sam",
+        contractor_trade: "plumbing",
+        status: example.status,
+        approved_at: null,
+        declined_at: null,
+        sent_at: null,
+        liveTotalCents: example.liveTotalCents,
+      });
+      const issued = parseSnapshotPayload(example.issued);
+      assert.ok(issued);
+      const args = { token, queryFn: db.queryFn, now: NOW };
+      const viewed = await approvalHttpResult(args);
+      assert.equal(viewed.status, 200);
+      assert.ok(viewed.html === renderUpdatedPage());
+      for (const action of ["approve", "decline"] as const) {
+        const result = await approvalHttpResult({ ...args, action, seen: approvalSeenMoney(issued) });
+        assert.equal(result.status, 409);
+        assert.ok(result.html === renderUpdatedPage());
+      }
+      assert.ok(db.calls.every((sql) => sql.startsWith("SELECT")));
+      assert.equal(db.row().status, example.status);
+      assert.equal(db.row().sent_at, null);
+      assert.equal(db.row().approved_at, null);
+      assert.equal(db.row().declined_at, null);
+    });
+  }
+
   it("shows a notice and refuses a decision when a draft no longer matches the snapshot", async () => {
     const token = generateApprovalToken();
     const db = createApprovalDb({
       tokenHash: hashApprovalToken(token),
       expires_at: FUTURE,
       quote_id: QUOTE_ID,
-      payload: payload(),
+      payload: completeDraftPayload(),
       contractor_display_name: "Sam",
       contractor_trade: "plumbing",
       status: "draft_local",
@@ -676,9 +819,11 @@ describe("draft approval links", () => {
   it("approves a draft, stamps sent_at once, and keeps a repeat tap at 409", async () => {
     const token = generateApprovalToken();
     const db = draftDb(token, "draft_local");
+    const seen = approvalSeenMoney(completeDraftPayload());
     const approved = await approvalHttpResult({
       token,
       action: "approve",
+      seen,
       queryFn: db.queryFn,
       now: NOW,
     });
@@ -719,9 +864,11 @@ describe("draft approval links", () => {
   it("declines a draft and does not rewrite an existing sent_at on a sent quote", async () => {
     const draftToken = generateApprovalToken();
     const draft = draftDb(draftToken, "draft_queued");
+    const seen = approvalSeenMoney(completeDraftPayload());
     const declined = await approvalHttpResult({
       token: draftToken,
       action: "decline",
+      seen,
       queryFn: draft.queryFn,
       now: NOW,
     });
@@ -745,7 +892,7 @@ describe("draft approval links", () => {
     const alreadySent = new Date("2026-10-02T12:00:00.000Z");
     const sentToken = generateApprovalToken();
     const sent = draftDb(sentToken, "sent", alreadySent);
-    const approved = await decideApproval(sent.queryFn, sentToken, "approve", NOW);
+    const approved = await decideApproval(sent.queryFn, sentToken, "approve", NOW, seen);
     assert.equal(approved.kind, "approved");
     assert.equal(sent.row().status, "approved");
     assert.equal(sent.row().sent_at?.toISOString(), alreadySent.toISOString());

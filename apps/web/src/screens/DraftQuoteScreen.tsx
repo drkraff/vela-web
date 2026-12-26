@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState } from "react";
-import { useNavigate, useParams } from "react-router-dom";
+import { Navigate, useNavigate, useParams } from "react-router-dom";
 import {
   AlertTriangle,
   Archive,
@@ -15,6 +15,7 @@ import {
   X,
 } from "lucide-react";
 import { LineItemEditSheet } from "../components/LineItemEditSheet";
+import { QuoteTotals } from "../components/QuoteTotals";
 import { SavedAudioPlayer } from "../components/SavedAudioPlayer";
 import { formatMoneyCents, formatQuantity, unitShortLabel } from "../domain/money";
 import {
@@ -23,8 +24,10 @@ import {
   countUnpricedLines,
   displayQuoteSubtitle,
   displayQuoteTitle,
-  isLineUnpriced,
+  hasInvalidSharePrice,
+  isFrozenStatus,
   lineTotalCents,
+  quoteShareError,
   quoteTotalCents,
   roomTotalCents,
 } from "../domain/quote-logic";
@@ -83,6 +86,7 @@ export function DraftQuoteScreen() {
     );
   }
 
+  if (isFrozenStatus(quote.status)) return <Navigate to={`/view/${quote.localId}`} replace />;
   const currentQuote: Quote = quote;
   const totalCents = quoteTotalCents(currentQuote.lineItems);
   const unpricedCount = countUnpricedLines(currentQuote.lineItems);
@@ -283,7 +287,7 @@ export function DraftQuoteScreen() {
 
   function openFirstMissingPrice() {
     const unpriced = currentQuote.lineItems.find(
-      (l) => l.optionRole !== "alt" && isLineUnpriced(l),
+      (l) => l.optionRole !== "alt" && hasInvalidSharePrice(l),
     );
     if (!unpriced) return;
     const el = lineRefs.current[unpriced.clientId];
@@ -292,8 +296,9 @@ export function DraftQuoteScreen() {
   }
 
   function goToSend() {
-    if (currentQuote.lineItems.filter((l) => l.optionRole !== "alt").length === 0) {
-      setToast("Add at least one item before sending");
+    if (quoteShareError(currentQuote.lineItems)) {
+      if (unpricedCount) openFirstMissingPrice();
+      else setShowAddLineSheet(true);
       return;
     }
     navigate(`/send/${currentQuote.localId}`);
@@ -304,7 +309,7 @@ export function DraftQuoteScreen() {
   const roomCount = currentQuote.rooms.length;
 
   return (
-    <div className="vela-shell flex min-h-dvh flex-col bg-vela-bg pb-[210px] safe-top">
+    <div className="vela-shell flex min-h-dvh flex-col bg-vela-bg pb-[255px] safe-top">
       {demoMode && (
         <div className="px-4 pt-1 pb-1">
           <div className="flex items-center justify-center rounded-full border border-vela-border bg-vela-surface px-3 py-1 text-[11px] text-vela-muted">
@@ -456,7 +461,7 @@ export function DraftQuoteScreen() {
 
             <div className="space-y-2.5">
               {section.lines.map((line) => {
-                const unpriced = isLineUnpriced(line);
+                const unpriced = hasInvalidSharePrice(line);
                 const tier = confidenceTier(line.confidence);
                 const unitLbl = unitShortLabel(line.unit);
                 const qtyDisplay = unitLbl
@@ -767,29 +772,24 @@ export function DraftQuoteScreen() {
       {/* Sticky Bottom Total + Primary Action Sheet (Mockup Screens 4 & 5) */}
       <div className="fixed bottom-0 left-0 right-0 z-30">
         <div className="vela-container rounded-t-sheet border-t border-vela-border bg-vela-surface/95 px-5 pt-4 pb-5 backdrop-blur-md shadow-[0_-12px_32px_rgba(0,0,0,0.65)] safe-bottom">
-          <div className="mb-3.5 flex items-end justify-between gap-3">
-            <div>
-              <div className="text-[11px] font-semibold uppercase tracking-wider text-vela-muted">
-                Total
-              </div>
-              <div className="text-[28px] font-extrabold leading-tight tracking-tight text-white tabular-nums">
-                {formatMoneyCents(totalCents, currency)}
-              </div>
-            </div>
-
-            <div className="text-right text-xs">
-              {unpricedCount > 0 ? (
-                <div className="text-vela-muted">
-                  So far · {unpricedCount} {unpricedCount === 1 ? "line has" : "lines have"} no
-                  price yet
+          <div className="mb-3.5">
+            {unpricedCount > 0 || !customerLineCount ? (
+              <div className="flex items-center justify-between gap-2 text-sm text-vela-muted">
+                <div>Subtotal so far
+                  <div className="text-2xl font-bold text-white tabular-nums">{formatMoneyCents(totalCents, currency)}</div>
                 </div>
-              ) : (
+                {unpricedCount > 0 && <span>{unpricedCount} {unpricedCount === 1 ? "price" : "prices"} missing</span>}
+              </div>
+            ) : (
+              <QuoteTotals subtotal={totalCents} contractor={contractor} />
+            )}
+            <div className="flex items-center justify-between text-xs">
+              {customerLineCount > 0 && unpricedCount === 0 && (
                 <div className="text-vela-muted">
                   {roomCount > 0 ? `${roomCount} room${roomCount > 1 ? "s" : ""} · ` : ""}
                   {customerLineCount} line{customerLineCount === 1 ? "" : "s"}
                 </div>
               )}
-
               {toCheckCount > 0 && unpricedCount === 0 && (
                 <button
                   type="button"
@@ -802,34 +802,23 @@ export function DraftQuoteScreen() {
             </div>
           </div>
 
-          {unpricedCount > 0 ? (
-            <>
-              <button
-                type="button"
-                onClick={openFirstMissingPrice}
-                className="flex min-h-[54px] w-full items-center justify-center gap-2 rounded-2xl bg-vela-accent text-[16px] font-semibold text-black active:scale-[0.99] transition-transform"
-              >
+          <button
+            type="button"
+            onClick={goToSend}
+            className="flex min-h-[54px] w-full items-center justify-center gap-2 rounded-2xl bg-vela-accent text-[16px] font-semibold text-black active:scale-[0.99] transition-transform"
+          >
+            {unpricedCount > 0 || !customerLineCount ? (
+              <>
                 <Plus className="h-5 w-5" strokeWidth={2.4} />
-                Add the missing price
-              </button>
-              <button
-                type="button"
-                onClick={goToSend}
-                className="mt-2 w-full py-1.5 text-center text-xs font-medium text-vela-muted hover:text-white"
-              >
-                Send without it
-              </button>
-            </>
-          ) : (
-            <button
-              type="button"
-              onClick={goToSend}
-              className="flex min-h-[54px] w-full items-center justify-center gap-2 rounded-2xl bg-vela-accent text-[16px] font-semibold text-black active:scale-[0.99] transition-transform"
-            >
-              <Send className="h-4 w-4" strokeWidth={2.3} />
-              Send quote
-            </button>
-          )}
+                {unpricedCount ? "Add missing price" : "Add item"}
+              </>
+            ) : (
+              <>
+                <Send className="h-4 w-4" strokeWidth={2.3} />
+                Send quote
+              </>
+            )}
+          </button>
         </div>
       </div>
 

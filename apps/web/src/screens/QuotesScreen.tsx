@@ -15,13 +15,18 @@ import {
 import { BottomNav } from "../components/BottomNav";
 import { InstallBanner } from "../components/InstallBanner";
 import { SwipeableArchivedQuote } from "../components/SwipeableArchivedQuote";
-import { formatMoneyCents } from "../domain/money";
+import { computeTaxTotals, formatMoneyCents } from "../domain/money";
 import {
   daysSinceSent,
   displayQuoteSubtitle,
   displayQuoteTitle,
+  frozenCustomerQuote,
+  frozenQuoteError,
+  frozenTotalLabel,
   isFrozenStatus,
   needsFollowUp,
+  quoteShareError,
+  quoteTotalCents,
 } from "../domain/quote-logic";
 import { buildFollowUpMessage, buildSmsHref, buildWhatsAppHref } from "../domain/share";
 import { useVelaStore } from "../store/use-vela-store";
@@ -104,12 +109,22 @@ export function QuotesScreen() {
   const currency = contractor?.currencyCode ?? "USD";
   const deadLetterCount = syncQueue.filter((i) => i.status === "dead_letter").length;
 
-  const followUpQuotes = useMemo(() => quotes.filter((q) => needsFollowUp(q)), [quotes]);
+  const followUpQuotes = useMemo(
+    () => quotes.filter((q) => needsFollowUp(q) && !frozenQuoteError(q)),
+    [quotes],
+  );
   const visibleQuotes = useMemo(() => {
     if (tab === "archived") return quotes.filter((q) => q.isArchived);
     if (tab === "followup") return followUpQuotes;
     return quotes.filter((q) => !q.isArchived);
   }, [quotes, followUpQuotes, tab]);
+
+  function amountLabel(q: Quote) {
+    if (isFrozenStatus(q.status)) return frozenTotalLabel(q);
+    const subtotal = quoteTotalCents(q.lineItems);
+    if (quoteShareError(q.lineItems)) return `Subtotal ${formatMoneyCents(subtotal, currency)}`;
+    return formatMoneyCents(computeTaxTotals(subtotal, contractor?.vatPercent ?? 0).totalCents, currency);
+  }
 
   function openQuote(q: Quote) {
     if (q.status === "ai_processing") {
@@ -252,6 +267,7 @@ export function QuotesScreen() {
         ) : (
           visibleQuotes.map((q) => {
             const sentDays = daysSinceSent(q);
+            const snapshot = frozenCustomerQuote(q);
             const canHardDelete =
               !q.serverId && q.status === "draft_local" && q.lineItems.length === 0;
             const isMenuOpen = menuQuoteId === q.localId;
@@ -283,7 +299,7 @@ export function QuotesScreen() {
                       className="flex flex-col items-end gap-1 text-right"
                     >
                       <span className="text-[16px] font-bold text-white tabular-nums">
-                        {formatMoneyCents(q.totalCents, currency)}
+                        {amountLabel(q)}
                       </span>
                       <StatusBadge status={q.status} />
                     </button>
@@ -305,14 +321,14 @@ export function QuotesScreen() {
                 </div>
 
                 {/* Follow-up actions */}
-                {tab === "followup" && (
+                {tab === "followup" && snapshot && (
                   <div className="space-y-2 border-t border-vela-border px-4 py-3">
                     <div className="grid grid-cols-2 gap-2">
                       <button
                         type="button"
                         onClick={() => {
                           const msg = buildFollowUpMessage(q, contractor, q.approvalUrl ?? null);
-                          window.location.href = buildSmsHref(q.customerPhone, msg);
+                          window.location.href = buildSmsHref(snapshot.customerPhone, msg);
                           void snoozeFollowUp(q.localId);
                           setToast("Follow-up opened · snoozed 3 days");
                         }}
@@ -323,9 +339,9 @@ export function QuotesScreen() {
                       </button>
                       <a
                         href={buildWhatsAppHref(
-                          q.customerPhone,
+                          snapshot.customerPhone,
                           buildFollowUpMessage(q, contractor, q.approvalUrl ?? null),
-                          contractor?.countryCode ?? null,
+                          snapshot.countryCode,
                         )}
                         target="_blank"
                         rel="noopener noreferrer"
@@ -486,7 +502,7 @@ export function QuotesScreen() {
               <span className="font-semibold text-white">
                 {displayQuoteTitle(confirmDeleteQuote)}
               </span>{" "}
-              ({formatMoneyCents(confirmDeleteQuote.totalCents, currency)}) will be permanently
+              ({amountLabel(confirmDeleteQuote)}) will be permanently
               removed along with its line items. This can’t be undone.
             </p>
             <div className="mt-5 flex gap-2.5">
