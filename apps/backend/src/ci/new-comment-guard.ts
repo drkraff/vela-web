@@ -92,10 +92,10 @@ function validatePath(filePath: string): void {
   if (segments.some((segment) => segment === "." || segment === "..")) {
     reject(`${filePath} contains a '.' or '..' segment`);
   }
-  const underApp = filePath.startsWith("apps/mobile/") || filePath.startsWith("apps/backend/");
+  const underApp = filePath.startsWith("apps/web/") || filePath.startsWith("apps/backend/");
   const typescriptFile = filePath.endsWith(".ts") || filePath.endsWith(".tsx");
   if (!underApp || !typescriptFile) {
-    reject(`${filePath} is not a TypeScript file under apps/mobile or apps/backend`);
+    reject(`${filePath} is not a TypeScript file under apps/web or apps/backend`);
   }
 }
 
@@ -350,7 +350,7 @@ function changedSources(repoRoot: string, diff: string): ChangedSource[] {
 }
 
 const COMPARE_FAILURE =
-  "Cannot compare comments to origin/master. Fetch it with: git fetch origin master";
+  "Cannot compare comments to origin/main. Fetch it with: git fetch origin main";
 
 function failCompare(): never {
   console.error(COMPARE_FAILURE);
@@ -379,7 +379,7 @@ function checkWorkingTree(): void {
     "-M",
     mergeBase,
     "--",
-    "apps/mobile",
+    "apps/web",
     "apps/backend",
   ]);
   const findings = findNewCommentViolations(changedSources(repoRoot, diff));

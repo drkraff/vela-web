@@ -5,14 +5,14 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { findNewCommentViolations, type ChangedSource } from "./new-comment-guard.js";
 
 const require = createRequire(import.meta.url);
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
 const SAMPLE = "apps/backend/src/example.ts";
-const TSX = "apps/mobile/src/Example.tsx";
+const TSX = "apps/web/src/Example.tsx";
 
 function allLines(text: string): number[] {
   if (text.length === 0) return [];
@@ -176,7 +176,7 @@ describe("new comment guard", () => {
   it("reports only comments added since the merge base", () => {
     const dir = mkdtempSync(path.join(tmpdir(), "comment-guard-"));
     const note = path.join(dir, "apps/backend/src/note.ts");
-    const tsx = require.resolve("tsx");
+    const tsx = pathToFileURL(require.resolve("tsx")).href;
     const guard = path.join(repoRoot, "apps/backend/src/ci/new-comment-guard.ts");
     const run = (args: readonly string[]) => {
       const result = spawnSync("git", args, {
@@ -198,7 +198,8 @@ describe("new comment guard", () => {
         encoding: "utf8",
       });
     try {
-      run(["init", "-b", "master"]);
+      run(["init", "-b", "main"]);
+      run(["config", "core.autocrlf", "false"]);
       mkdirSync(path.dirname(note), { recursive: true });
       writeFileSync(note, "export const n = 1;\n// already here\n");
       run(["add", "."]);
@@ -221,7 +222,7 @@ describe("new comment guard", () => {
   });
 
   it("accepts this branch", () => {
-    const result = spawnSync(process.execPath, ["scripts/check-new-comments.mjs"], {
+    const result = spawnSync(process.execPath, ["--import", "tsx", "apps/backend/src/ci/new-comment-guard.ts"], {
       cwd: repoRoot,
       encoding: "utf8",
     });
