@@ -6,7 +6,7 @@ import type {
   QuoteLineItem,
   QuoteStatus,
 } from "../types/models";
-import { formatQuantity } from "./money";
+import { formatQuantity, POSTGRES_INTEGER_MAX } from "./money";
 
 export const FOLLOW_UP_AFTER_DAYS = 3;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -104,8 +104,25 @@ export function countLinesToCheck(lines: QuoteLineItem[]): number {
   ).length;
 }
 
-export function countUnpricedLines(lines: QuoteLineItem[]): number {
-  return lines.filter((l) => l.optionRole !== "alt" && isLineUnpriced(l)).length;
+export function hasInvalidSharePrice(line: Pick<QuoteLineItem, "unitPriceCents">): boolean {
+  const cents = line.unitPriceCents;
+  return cents == null || !Number.isInteger(cents) || cents <= 0 || cents > POSTGRES_INTEGER_MAX;
+}
+
+type ShareLine = Pick<QuoteLineItem, "optionRole" | "unitPriceCents">;
+
+export function countUnpricedLines(lines: readonly ShareLine[]): number {
+  return lines.filter((line) => line.optionRole !== "alt" && hasInvalidSharePrice(line)).length;
+}
+
+export function quoteShareError(lines: readonly ShareLine[]): string | null {
+  if (!lines.some((line) => line.optionRole !== "alt")) {
+    return "Add at least one item before sending";
+  }
+  if (countUnpricedLines(lines) > 0) {
+    return "Enter a positive price for every item shown to the customer before sending";
+  }
+  return null;
 }
 
 export function displayQuoteTitle(quote: Quote): string {

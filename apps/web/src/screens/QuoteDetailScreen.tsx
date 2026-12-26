@@ -1,4 +1,4 @@
-import { useNavigate, useParams } from "react-router-dom";
+import { Navigate, useNavigate, useParams } from "react-router-dom";
 import {
   Archive,
   ChevronLeft,
@@ -11,7 +11,9 @@ import {
 import { computeTaxTotals, formatMoneyCents, formatQuantity, unitShortLabel } from "../domain/money";
 import {
   displayQuoteTitle,
+  isFrozenStatus,
   lineTotalCents,
+  quoteShareError,
   quoteTotalCents,
   roomTotalCents,
 } from "../domain/quote-logic";
@@ -36,7 +38,9 @@ export function QuoteDetailScreen() {
     );
   }
 
+  if (!isFrozenStatus(quote.status)) return <Navigate to={`/draft/${quote.localId}`} replace />;
   const currentQuote = quote;
+  const blocked = quoteShareError(quote.lineItems);
   const currency = contractor?.currencyCode ?? "USD";
   const subtotal = quoteTotalCents(currentQuote.lineItems);
   const totals = computeTaxTotals(subtotal, contractor?.vatPercent ?? 0);
@@ -183,23 +187,32 @@ export function QuoteDetailScreen() {
         )}
 
         {/* Actions */}
+        {blocked && (
+          <p className="text-sm text-vela-warning">
+            This quote is incomplete. Duplicate it to finish pricing before sharing.
+          </p>
+        )}
         <div className="grid grid-cols-2 gap-3 pt-2">
-          <button
-            type="button"
-            onClick={() => void handleSharePdf()}
-            className="flex min-h-[50px] items-center justify-center gap-2 rounded-2xl bg-vela-accent text-sm font-semibold text-black"
-          >
-            <FileDown className="h-4 w-4" />
-            Share PDF
-          </button>
-          <button
-            type="button"
-            onClick={() => void handleCopyLink()}
-            className="flex min-h-[50px] items-center justify-center gap-2 rounded-2xl border border-vela-border bg-vela-card text-sm font-semibold text-white"
-          >
-            <Link2 className="h-4 w-4 text-vela-muted" />
-            Copy link
-          </button>
+          {!blocked && (
+            <>
+              <button
+                type="button"
+                onClick={() => void handleSharePdf()}
+                className="flex min-h-[50px] items-center justify-center gap-2 rounded-2xl bg-vela-accent text-sm font-semibold text-black"
+              >
+                <FileDown className="h-4 w-4" />
+                Share PDF
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleCopyLink()}
+                className="flex min-h-[50px] items-center justify-center gap-2 rounded-2xl border border-vela-border bg-vela-card text-sm font-semibold text-white"
+              >
+                <Link2 className="h-4 w-4 text-vela-muted" />
+                Copy link
+              </button>
+            </>
+          )}
           <button
             type="button"
             onClick={async () => {

@@ -22,6 +22,7 @@ import {
   displayQuoteTitle,
   isFrozenStatus,
   needsFollowUp,
+  quoteShareError,
 } from "../domain/quote-logic";
 import { buildFollowUpMessage, buildSmsHref, buildWhatsAppHref } from "../domain/share";
 import { useVelaStore } from "../store/use-vela-store";
@@ -104,7 +105,10 @@ export function QuotesScreen() {
   const currency = contractor?.currencyCode ?? "USD";
   const deadLetterCount = syncQueue.filter((i) => i.status === "dead_letter").length;
 
-  const followUpQuotes = useMemo(() => quotes.filter((q) => needsFollowUp(q)), [quotes]);
+  const followUpQuotes = useMemo(
+    () => quotes.filter((q) => needsFollowUp(q) && !quoteShareError(q.lineItems)),
+    [quotes],
+  );
   const visibleQuotes = useMemo(() => {
     if (tab === "archived") return quotes.filter((q) => q.isArchived);
     if (tab === "followup") return followUpQuotes;

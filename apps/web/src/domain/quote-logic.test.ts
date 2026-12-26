@@ -9,11 +9,13 @@ import {
   buildDuplicateDraft,
   computeLocalStats,
   confidenceTier,
+  countUnpricedLines,
   displayQuoteSubtitle,
   displayQuoteTitle,
   needsFollowUp,
   previewPastedRates,
   provenanceCaption,
+  quoteShareError,
   quoteTotalCents,
   toCustomerQuotePayload,
 } from "./quote-logic";
@@ -115,6 +117,27 @@ describe("money and markup math", () => {
 });
 
 describe("quote logic invariants", () => {
+  it("requires at least one selected item and ignores alternate prices", () => {
+    const alt = sampleLine({ optionRole: "alt", unitPriceCents: null });
+    expect(quoteShareError([])).toMatch(/at least one item/);
+    expect(quoteShareError([alt])).toMatch(/at least one item/);
+    expect(countUnpricedLines([alt])).toBe(0);
+    for (const unitPriceCents of [1, 2147483647]) {
+      const base = sampleLine({ optionRole: "base", unitPriceCents });
+      expect(quoteShareError([base, alt])).toBeNull();
+      expect(countUnpricedLines([base, alt])).toBe(0);
+    }
+  });
+
+  it.each([null, 0, -1, NaN, Infinity, 1.5, 2147483648])(
+    "blocks a selected line priced at %s cents even if other lines are priced",
+    (unitPriceCents) => {
+      const lines = [sampleLine(), sampleLine({ optionRole: "base", unitPriceCents })];
+      expect(quoteShareError(lines)).toMatch(/positive price/);
+      expect(countUnpricedLines(lines)).toBe(1);
+    },
+  );
+
   it("maps confidence thresholds into plain tiers", () => {
     expect(confidenceTier(0.9)).toBe("clean");
     expect(confidenceTier(0.75)).toBe("review");

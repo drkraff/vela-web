@@ -1,8 +1,8 @@
 import { useState } from "react";
-import { useNavigate, useParams } from "react-router-dom";
+import { Navigate, useNavigate, useParams } from "react-router-dom";
 import { Check, ChevronLeft, FileDown, Link2, MessageCircle, MessageSquare } from "lucide-react";
 import { computeTaxTotals, formatMoneyCents, taxLabelForCountry } from "../domain/money";
-import { displayQuoteTitle, quoteTotalCents } from "../domain/quote-logic";
+import { displayQuoteTitle, isFrozenStatus, quoteShareError, quoteTotalCents } from "../domain/quote-logic";
 import {
   buildQuoteShareMessage,
   buildSmsHref,
@@ -10,7 +10,8 @@ import {
   isIOSDevice,
   shareOrDownloadPdf,
 } from "../domain/share";
-import { useVelaStore } from "../store/use-vela-store";
+import { currentShareDraft, shareKey, useVelaStore } from "../store/use-vela-store";
+import type { Quote } from "../types/models";
 
 export function SendQuoteScreen() {
   const { id } = useParams<{ id: string }>();
@@ -18,16 +19,15 @@ export function SendQuoteScreen() {
 
   const quote = useVelaStore((s) => s.quotes.find((q) => q.localId === id));
   const contractor = useVelaStore((s) => s.contractor);
-  const saveQuoteDraft = useVelaStore((s) => s.saveQuoteDraft);
+  const saveQuotePhone = useVelaStore((s) => s.saveQuotePhone);
   const mintApprovalLinkAndSend = useVelaStore((s) => s.mintApprovalLinkAndSend);
   const markQuoteSent = useVelaStore((s) => s.markQuoteSent);
   const setToast = useVelaStore((s) => s.setToast);
 
   const [phone, setPhone] = useState(quote?.customerPhone ?? "");
   const [phoneSaved, setPhoneSaved] = useState(Boolean(quote?.customerPhone));
-  const [busy, setBusy] = useState<null | "text" | "whatsapp" | "copy" | "pdf">(null);
-  const [askMarkSent, setAskMarkSent] = useState(false);
-  const [readyWhatsAppHref, setReadyWhatsAppHref] = useState<string | null>(null);
+  const [busy, setBusy] = useState<null | "text" | "whatsapp" | "copy" | "pdf" | "sent">(null);
+  const [prepared, setPrepared] = useState<{ quote: Quote; whatsapp?: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   if (!quote) {
@@ -38,7 +38,11 @@ export function SendQuoteScreen() {
     );
   }
 
+  if (isFrozenStatus(quote.status)) return <Navigate to={`/view/${quote.localId}`} replace />;
+  if (quote.status === "ai_processing") return <Navigate to={`/building/${quote.localId}`} replace />;
+  if (quoteShareError(quote.lineItems)) return <Navigate to={`/draft/${quote.localId}`} replace />;
   const currentQuote = quote;
+  const ready = prepared && shareKey(prepared.quote) === shareKey(quote) ? prepared : null;
   const currency = contractor?.currencyCode ?? "USD";
   const subtotalCents = quoteTotalCents(currentQuote.lineItems);
   const totals = computeTaxTotals(subtotalCents, contractor?.vatPercent ?? 0);
@@ -48,34 +52,28 @@ export function SendQuoteScreen() {
   function persistPhone(val: string) {
     setPhone(val);
     setPhoneSaved(false);
-    setReadyWhatsAppHref(null);
+    setPrepared(null);
     const trimmed = val.trim() || null;
-    if (trimmed !== currentQuote.customerPhone) {
-      void saveQuoteDraft({ ...currentQuote, customerPhone: trimmed });
-      if (trimmed) setPhoneSaved(true);
-    }
+    void saveQuotePhone(currentQuote.localId, trimmed)
+      .then(() => setPhoneSaved(Boolean(trimmed)))
+      .catch(() => setError("Could not save the phone number. Review the draft."));
   }
 
-  async function ensureApprovalUrl(): Promise<string | null> {
-    const res = await mintApprovalLinkAndSend(currentQuote.localId, {
-      customerPhone: phone.trim() || null,
-      markSent: false,
+  async function prepareShare() {
+    setPrepared(null);
+    return mintApprovalLinkAndSend(currentQuote.localId, {
+      reviewed: { ...currentQuote, customerPhone: phone.trim() || null },
     });
-    return res.approvalUrl;
   }
 
   async function handleTextQuote() {
     setError(null);
     setBusy("text");
     try {
-      const url = await ensureApprovalUrl();
-      const body = buildQuoteShareMessage(
-        { ...currentQuote, customerPhone: phone.trim() || null },
-        contractor,
-        url,
-      );
-      window.location.href = buildSmsHref(phone, body);
-      setAskMarkSent(true);
+      const { quote, approvalUrl } = await prepareShare();
+      const body = buildQuoteShareMessage(quote, contractor, approvalUrl);
+      window.location.href = buildSmsHref(quote.customerPhone, body);
+      setPrepared({ quote });
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not prepare quote link.");
     } finally {
@@ -83,41 +81,20 @@ export function SendQuoteScreen() {
     }
   }
 
-  const readySyncedWhatsAppHref =
-    currentQuote.approvalUrl && !currentQuote.localDirty
-      ? buildWhatsAppHref(
-          phone,
-          buildQuoteShareMessage(
-            { ...currentQuote, customerPhone: phone.trim() || null },
-            contractor,
-            currentQuote.approvalUrl,
-          ),
-          contractor?.countryCode ?? null,
-        )
-      : null;
-
   async function handleWhatsAppQuote() {
     setError(null);
     setBusy("whatsapp");
-    // Open synchronously only on non-iOS browsers so async network calls don't
-    // trip popup blockers; on iOS standalone PWAs, fall back to a real <a> tap.
     const popup = !isIOSDevice() ? window.open("", "_blank") : null;
     try {
-      const url = await ensureApprovalUrl();
-      const body = buildQuoteShareMessage(
-        { ...currentQuote, customerPhone: phone.trim() || null },
-        contractor,
-        url,
-      );
-      const href = buildWhatsAppHref(phone, body, contractor?.countryCode ?? null);
+      const { quote, approvalUrl } = await prepareShare();
+      const body = buildQuoteShareMessage(quote, contractor, approvalUrl);
+      const href = buildWhatsAppHref(quote.customerPhone, body, contractor?.countryCode ?? null);
       if (popup && !popup.closed) {
         popup.opener = null;
         popup.location.href = href;
-        setReadyWhatsAppHref(null);
-        setAskMarkSent(true);
+        setPrepared({ quote });
       } else {
-        setReadyWhatsAppHref(href);
-        setAskMarkSent(false);
+        setPrepared({ quote, whatsapp: href });
       }
     } catch (err) {
       if (popup && !popup.closed) {
@@ -133,11 +110,10 @@ export function SendQuoteScreen() {
     setError(null);
     setBusy("copy");
     try {
-      const url = await ensureApprovalUrl();
-      if (!url) throw new Error("Approval link unavailable right now.");
-      await navigator.clipboard.writeText(url);
+      const { quote, approvalUrl } = await prepareShare();
+      await navigator.clipboard.writeText(approvalUrl);
       setToast("Approval link copied");
-      setAskMarkSent(true);
+      setPrepared({ quote });
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not copy link.");
     } finally {
@@ -149,15 +125,14 @@ export function SendQuoteScreen() {
     setError(null);
     setBusy("pdf");
     try {
-      const url = await ensureApprovalUrl();
-      const result = await shareOrDownloadPdf(currentQuote, contractor, url);
+      const { quote, approvalUrl } = await prepareShare();
+      const result = await shareOrDownloadPdf(quote, contractor, approvalUrl, undefined, async () => {
+        await currentShareDraft(quote.localId, quote);
+      });
       setToast(result === "shared" ? "PDF shared" : "PDF downloaded");
-      setAskMarkSent(true);
+      setPrepared({ quote });
     } catch (err) {
-      // User cancelling native share sheet is not an error
-      if (err instanceof Error && err.name === "AbortError") {
-        setAskMarkSent(true);
-      } else {
+      if (!(err instanceof Error && err.name === "AbortError")) {
         setError(err instanceof Error ? err.message : "Could not generate PDF.");
       }
     } finally {
@@ -166,9 +141,17 @@ export function SendQuoteScreen() {
   }
 
   async function confirmSent() {
-    await markQuoteSent(currentQuote.localId);
-    setToast("Marked as sent");
-    navigate("/", { replace: true });
+    if (!ready) return;
+    setBusy("sent");
+    try {
+      await markQuoteSent(currentQuote.localId, ready.quote);
+      setToast("Marked as sent");
+      navigate("/", { replace: true });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not mark quote sent.");
+    } finally {
+      setBusy(null);
+    }
   }
 
   return (
@@ -228,6 +211,7 @@ export function SendQuoteScreen() {
           <div className="flex items-center justify-between rounded-card border border-vela-border bg-vela-card px-4 py-3.5">
             <input
               type="tel"
+              disabled={busy !== null}
               value={phone}
               onChange={(e) => persistPhone(e.target.value)}
               placeholder="(555) 013-2044"
@@ -250,31 +234,36 @@ export function SendQuoteScreen() {
           </div>
         )}
 
-        {/* Direct tap-to-open link for iOS PWAs (avoids async popup blocking) */}
-        {readyWhatsAppHref && (
+        {ready?.whatsapp && (
           <div className="mt-5 rounded-card border border-vela-success/40 bg-vela-successSoft p-4">
             <p className="text-sm font-semibold text-white">WhatsApp message ready</p>
             <p className="mt-1 text-xs text-vela-muted">
               Tap below to open WhatsApp with your quote message and approval link pre-filled.
             </p>
-            <a
-              href={readyWhatsAppHref}
-              target="_blank"
-              rel="noopener noreferrer"
-              onClick={() => {
-                setReadyWhatsAppHref(null);
-                setAskMarkSent(true);
+            <button
+              type="button"
+              disabled={busy !== null}
+              onClick={async () => {
+                if (!ready.whatsapp) return;
+                try {
+                  await currentShareDraft(currentQuote.localId, ready.quote);
+                  window.location.href = ready.whatsapp;
+                  setPrepared({ quote: ready.quote });
+                } catch (err) {
+                  setPrepared(null);
+                  setError(err instanceof Error ? err.message : "Please prepare the quote again.");
+                }
               }}
               className="mt-3 flex min-h-[48px] w-full items-center justify-center gap-2 rounded-xl bg-vela-success text-sm font-semibold text-black active:opacity-90"
             >
               <MessageCircle className="h-4 w-4" />
               Open WhatsApp
-            </a>
+            </button>
           </div>
         )}
 
         {/* Mark quote sent confirmation card */}
-        {askMarkSent && (
+        {ready && !ready.whatsapp && (
           <div className="mt-5 rounded-card border border-vela-accent/40 bg-vela-accentSoft p-4">
             <p className="text-sm font-semibold text-white">Mark quote sent?</p>
             <p className="mt-1 text-xs text-vela-muted">
@@ -284,6 +273,7 @@ export function SendQuoteScreen() {
             <div className="mt-3 flex gap-2.5">
               <button
                 type="button"
+                disabled={busy !== null}
                 onClick={() => void confirmSent()}
                 className="flex-1 rounded-xl bg-vela-accent py-2.5 text-sm font-semibold text-black"
               >
@@ -291,7 +281,8 @@ export function SendQuoteScreen() {
               </button>
               <button
                 type="button"
-                onClick={() => setAskMarkSent(false)}
+                disabled={busy !== null}
+                onClick={() => setPrepared(null)}
                 className="flex-1 rounded-xl bg-vela-card py-2.5 text-sm font-semibold text-white border border-vela-border"
               >
                 Not yet
@@ -317,36 +308,19 @@ export function SendQuoteScreen() {
               : "Text quote"}
         </button>
 
-        {readySyncedWhatsAppHref ? (
-          <a
-            href={readySyncedWhatsAppHref}
-            target="_blank"
-            rel="noopener noreferrer"
-            onClick={() => {
-              setReadyWhatsAppHref(null);
-              setAskMarkSent(true);
-            }}
-            className="flex min-h-[50px] w-full items-center justify-center gap-2 rounded-2xl border border-vela-success/35 bg-vela-successSoft text-[15px] font-semibold text-vela-success active:opacity-90"
-          >
-            <MessageCircle className="h-5 w-5" />
-            {firstName ? `Send via WhatsApp to ${firstName}` : "Send via WhatsApp"}
-          </a>
-        ) : (
-          <button
-            type="button"
-            disabled={busy !== null}
-            onClick={() => void handleWhatsAppQuote()}
-            className="flex min-h-[50px] w-full items-center justify-center gap-2 rounded-2xl border border-vela-success/35 bg-vela-successSoft text-[15px] font-semibold text-vela-success active:opacity-90 disabled:opacity-50"
-          >
-            <MessageCircle className="h-5 w-5" />
-            {busy === "whatsapp"
-              ? "Preparing WhatsApp…"
-              : firstName
-                ? `Send via WhatsApp to ${firstName}`
-                : "Send via WhatsApp"}
-          </button>
-        )}
-
+        <button
+          type="button"
+          disabled={busy !== null}
+          onClick={() => void handleWhatsAppQuote()}
+          className="flex min-h-[50px] w-full items-center justify-center gap-2 rounded-2xl border border-vela-success/35 bg-vela-successSoft text-[15px] font-semibold text-vela-success active:opacity-90 disabled:opacity-50"
+        >
+          <MessageCircle className="h-5 w-5" />
+          {busy === "whatsapp"
+            ? "Preparing WhatsApp…"
+            : firstName
+              ? `Send via WhatsApp to ${firstName}`
+              : "Send via WhatsApp"}
+        </button>
         <div className="grid grid-cols-2 gap-3">
           <button
             type="button"
