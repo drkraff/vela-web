@@ -182,6 +182,39 @@ describe("correction boundaries", () => {
     assert.deepEqual(supplementSpokenExtract(text, first.items, first.spokenHours, catalog), first);
   });
 
+  it("keeps hours included in a flat fee separate from additional hourly work", async () => {
+    const flat = { name: "Labor", quantity: 1, unit: "job", spokenUnitPriceCents: 10000 };
+    const hourly = { id: SOCKET_ID, name: "Labor", unit: "hour", unit_price_cents: 7500 };
+    for (const catalog of [[], [hourly]]) {
+      const options = { catalog, hourlyRateCents: 7500 };
+      for (const phrase of ["including two hours", "for two hours", "two hours at no extra charge"]) {
+        const included = await draftSpeech("Flat labor fee $100 " + phrase, [flat], options);
+        assert.deepEqual(included.map(l => [l.unit, l.quantity, l.unitPriceCents]), [["job", 1, 10000]], phrase);
+      }
+      for (const phrase of ["including materials plus two hours of cleanup", "plus cleanup for two hours"]) {
+        const additional = await draftSpeech("Flat labor fee $100 " + phrase, [flat], options);
+        assert.deepEqual(additional.map(l => [l.unit, l.quantity, l.unitPriceCents]), [
+          ["job", 1, 10000], ["hour", 2, 7500],
+        ], phrase);
+      }
+      const extra = await draftSpeech("Flat labor fee $100 plus two hours of cleanup.", [
+        flat, { name: "Cleanup", quantity: 2, unit: "hour" },
+      ], options);
+      assert.deepEqual(extra.map(l => [l.unit, l.quantity, l.unitPriceCents]), [
+        ["job", 1, 10000], ["hour", 2, 7500],
+      ]);
+    }
+  });
+
+  it("corrects a spoken flat labor price even when the saved Labor rate is hourly", async () => {
+    const lines = await draftSpeech("Charge $100 for labor, actually $125.", [
+      { name: "Labor", quantity: 1, unit: "job", spokenUnitPriceCents: 10000 },
+    ], { catalog: [{ id: SOCKET_ID, name: "Labor", unit: "hour", unit_price_cents: 7500 }] });
+    assert.deepEqual(lines.map(l => [l.unit, l.quantity, l.unitPriceCents, l.priceSource]), [
+      ["job", 1, 12500, "spoken"],
+    ]);
+  });
+
   it("preserves separate work and rates in the same sentence", async () => {
     const mixed = await draftSpeech("Two sockets at $35 each, actually make that $40, plus 150 for cable.", [socket]);
     assert.deepEqual(mixed.map(l => [l.quantity, l.unitPriceCents]), [[2, 4000], [1, 15000]]);

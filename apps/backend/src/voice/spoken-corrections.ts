@@ -1,5 +1,6 @@
 import { isStorableHours, isStorableNonNegativeCents, isStorableQuantity } from "../quotes/integer-money.js";
 import type { AILineItem } from "../types/voice.js";
+import { isSpokenFlatLabor } from "../workers/voice-price-attach.js";
 import type { VoiceCatalogHint } from "./hebrew-spoken.js";
 import { parseLeadingAmount } from "./spoken-amount.js";
 
@@ -38,7 +39,8 @@ function compatible(item: AILineItem, catalog: Catalog) {
   if (typeof item.name !== "string" || !item.name.trim()) return false;
   const byId = catalog.find(row => row.id === item.catalogItemId);
   const matches = byId ? [byId] : catalog.filter(row => row.name.toLowerCase() === item.name?.trim().toLowerCase());
-  return matches.every(row => noun(row.name) === noun(item.name ?? "") && (!row.unit || row.unit === item.unit));
+  return matches.every(row => noun(row.name) === noun(item.name ?? "") &&
+    (!row.unit || row.unit === item.unit || (row.unit === "hour" && isSpokenFlatLabor(item))));
 }
 
 function uniqueLine(items: AILineItem[], name: string, catalog: Catalog) {
@@ -65,7 +67,6 @@ function correctPrice(items: AILineItem[], before: string, replacements: string[
   if (old == null) return;
   const prices = [old];
   for (const text of replacements) {
-    // Only expand "two fifty" when correcting a price already in the hundreds.
     const shorthand = /^(one|two|three|four|five|six|seven|eight|nine) (twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?: dollars)?$/.exec(text);
     const next = shorthand && original.amount >= 100 && original.amount < 1000
       ? readValue(shorthand[1] + " hundred " + shorthand[2]) : readValue(text);
@@ -84,7 +85,6 @@ function correctHours(draft: Draft, values: Value[], catalog: Catalog) {
   const line = labor[0];
   if (labor.length > 1) return;
   if (line && (line.unit !== "hour" || !compatible(line, catalog))) {
-    // An hourly fallback here would add a second charge beside a fixed job.
     draft.spokenHours = null;
     return;
   }
@@ -139,8 +139,6 @@ function correctClause(draft: Draft, before: string, replacements: string[], cat
   item.quantitySpoken = true;
 }
 
-// Prevent the generic price matcher from applying a replacement to a different line.
-// Preserve separate work, including a rate or lump sum following a corrected count.
 export function splitCorrections(text: string) {
   const changes: Array<{ before: string; replacements: string[] }> = [];
   if (!CUE.test(text)) return { text, changes };
@@ -157,10 +155,9 @@ export function splitCorrections(text: string) {
     const last = parts.at(-1)!;
     const value = readValue(last);
     if (!value) return sentence;
-    // Split after the full number so "three hundred and five" stays together.
-    const tail = last.slice(value.end);
-    const extra = tail.match(/(?:,\s*|\s+)(?:plus |and (?=add\b|.*\$|.*\beach\b)|add ).+$/)?.[0]
-      ?? tail.match(/,\s+(?!or\b|maybe\b)[\w ]+ \$\d[^,]* each\b.*$/)?.[0] ?? "";
+    const afterAmount = last.slice(value.end);
+    const extra = afterAmount.match(/(?:,\s*|\s+)(?:plus |and (?=add\b|.*\$|.*\beach\b)|add ).+$/)?.[0]
+      ?? afterAmount.match(/,\s+(?!or\b|maybe\b)[\w ]+ \$\d[^,]* each\b.*$/)?.[0] ?? "";
     if (extra) parts[parts.length - 1] = last.slice(0, -extra.length);
     const replacements = parts.map(part => part.trim().replace(/[.,;]+$/, "").trim());
     const following = sentences[index + 1] ?? "";

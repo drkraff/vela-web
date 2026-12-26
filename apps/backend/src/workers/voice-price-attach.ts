@@ -77,6 +77,17 @@ export function isExactLaborName(name: string): boolean {
   return EXACT_LABOR_NAME_RE.test(name.trim());
 }
 
+export function isSpokenFlatLabor(line: {
+  name?: string;
+  unit?: string | null;
+  quantity?: number;
+  spokenUnitPriceCents?: number | null;
+}): boolean {
+  return line.unit === "job" && line.quantity === 1 && typeof line.name === "string" &&
+    isExactLaborName(line.name) && isPositiveCents(line.spokenUnitPriceCents) &&
+    isStorableNonNegativeCents(line.spokenUnitPriceCents);
+}
+
 export function isUnpricedStandaloneLaborLine(line: {
   name: string;
   catalogItemId?: string | null;

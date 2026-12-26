@@ -149,14 +149,13 @@ export function customerQuoteMoneyChanged(
 }
 
 export function approvalSeenMoney(payload: ApprovalVersion): string {
-  // Keep unchanged legacy links valid, but require fresh review if any displayed cent changes.
   const rate = payload.vatPercent ?? 0;
-  const changedRounding = payload.rounding === "half-up" && (
+  const roundingChangesDisplayedCents = payload.rounding === "half-up" && (
     payload.lineItems.some(line => lineAmountCents(line) !== Math.round(line.quantity * (line.unitPriceCents ?? 0))) ||
     vatCents(payload.totalCents, rate) !== Math.round(payload.totalCents * rate / 100)
   );
   const version = JSON.stringify({
-    rounding: changedRounding ? payload.rounding : undefined,
+    rounding: roundingChangesDisplayedCents ? payload.rounding : undefined,
     customerPhone: payload.customerPhone?.trim() || null,
     customerName: payload.customerName?.trim() || null,
     jobTitle: payload.jobTitle?.trim() || null,

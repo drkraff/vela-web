@@ -62,7 +62,6 @@ function hundredMultiplier(word: string | undefined): number | null {
   return value;
 }
 
-/** Major units (shekels/dollars), not cents. Digits or "one hundred". */
 export function parseLeadingAmount(source: string): { amount: number; start: number; end: number } | null {
   const start = source.length - source.trimStart().length;
   const text = source.slice(start);

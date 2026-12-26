@@ -14,6 +14,7 @@ import { applySpokenCorrections, splitCorrections } from "./spoken-corrections.j
 import { applyHebrewSpokenExtract, type VoiceCatalogHint } from "./hebrew-spoken.js";
 import {
   SYNTHESIZED_LABOR_NAME,
+  isSpokenFlatLabor,
   isUnpricedStandaloneLaborLine,
   parseSpokenHours,
 } from "../workers/voice-price-attach.js";
@@ -159,6 +160,12 @@ function setSpokenPrice(item: AILineItem, cents: number): void {
 
 const HOUR_WORD =
   "\\d+(?:\\.\\d+)?|twelve|eleven|ten|nine|eight|seven|six|five|four|three|two|one|an|a";
+
+const HOURS_IN_FLAT_FEE = new RegExp(
+  String.raw`\b(?:includes?|including|covers?|\d+(?:\.\d+)?(?: dollars?)? for)\s+(?:up to\s+)?` +
+    String.raw`(?:${HOUR_WORD})(?: and a half)?\s*(?:hours?|hrs?)\b|\b(?:hours?|hrs?) (?:included|at no extra charge)\b`,
+  "i",
+);
 
 const HOUR_WORD_VALUES: Record<string, number> = {
   a: 1,
@@ -727,6 +734,10 @@ function supplementEnglish(transcript: string, items: AILineItem[], spokenHours:
   // "labour 100" plus a guessed spokenHours of 0.5 is not half an hour.
   const modelHours = transcriptHasHourLanguage(transcript) ? parseSpokenHours(spokenHours) : null;
   const hours = fromTranscript ?? modelHours;
+  if (hours != null && !labourCharge?.hourly && !next.some(isHourLine) &&
+      next.some(isSpokenFlatLabor) && HOURS_IN_FLAT_FEE.test(text)) {
+    return { items: next, spokenHours: null };
+  }
 
   // No hours spoken: the labour figure is the whole amount (1 job at that
   // price). Do not keep an invented 0.5h line, and do not leave the price
