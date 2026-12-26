@@ -21,6 +21,7 @@ import {
   type CustomerQuotePayload,
 } from "./customer-payload.js";
 import { buildQuoteSnapshotPayload, type SnapshotQueryFn } from "./quote-snapshot.js";
+import { quoteSendError } from "./send-readiness.js";
 import { isFrozenQuoteStatus } from "./statuses.js";
 import {
   formatMoneyCents,
@@ -724,7 +725,7 @@ export async function draftSnapshotIsStale(
   row: ApprovalRow,
 ): Promise<boolean> {
   const issued = parseSnapshotPayload(row.payload);
-  if (!issued) return true;
+  if (!issued || quoteSendError(issued.lineItems)) return true;
   const quoteResult = await queryFn(SELECT_APPROVAL_QUOTE_SQL, [row.quote_id]);
   if (quoteResult.rows.length === 0) return true;
   const live = quoteResult.rows[0] as LiveQuoteRow;

@@ -16,6 +16,7 @@ import {
   renderUpdatedPage,
 } from "./approval-page.js";
 import { generateApprovalToken, hashApprovalToken } from "./approval-token.js";
+import { approvalSeenMoney } from "./customer-payload.js";
 import type { SnapshotQueryFn } from "./quote-snapshot.js";
 
 const QUOTE_ID = "11111111-1111-4111-8111-111111111111";
@@ -561,12 +562,16 @@ describe("draft approval links", () => {
     "failed_send",
   ];
 
+  function completeDraftPayload() {
+    return payload({ lineItems: payload().lineItems.slice(0, 1) });
+  }
+
   function draftDb(token: string, status: string, sentAt: Date | null = null) {
     return createApprovalDb({
       tokenHash: hashApprovalToken(token),
       expires_at: FUTURE,
       quote_id: QUOTE_ID,
-      payload: payload({ totalCents: 25000 }),
+      payload: completeDraftPayload(),
       contractor_display_name: "Sam",
       contractor_trade: "plumbing",
       status,
@@ -599,13 +604,59 @@ describe("draft approval links", () => {
     }
   });
 
+  for (const example of [
+    { reason: "a missing price", status: "draft_local", issued: payload() },
+    {
+      reason: "a zero price",
+      status: "draft_queued",
+      issued: payload({
+        lineItems: payload().lineItems.map((line) => ({ ...line, unitPriceCents: line.unitPriceCents ?? 0 })),
+      }),
+    },
+    { reason: "no items", status: "draft_local", issued: payload({ lineItems: [], totalCents: 0 }) },
+    { reason: "a price removed after issue", status: "draft_queued", issued: completeDraftPayload(), liveTotalCents: 0 },
+  ]) {
+    it(`hides the draft and blocks both decisions for ${example.reason}`, async () => {
+      const token = generateApprovalToken();
+      const db = createApprovalDb({
+        tokenHash: hashApprovalToken(token),
+        expires_at: FUTURE,
+        quote_id: QUOTE_ID,
+        payload: example.issued,
+        contractor_display_name: "Sam",
+        contractor_trade: "plumbing",
+        status: example.status,
+        approved_at: null,
+        declined_at: null,
+        sent_at: null,
+        liveTotalCents: example.liveTotalCents,
+      });
+      const issued = parseSnapshotPayload(example.issued);
+      assert.ok(issued);
+      const args = { token, queryFn: db.queryFn, now: NOW };
+      const viewed = await approvalHttpResult(args);
+      assert.equal(viewed.status, 200);
+      assert.ok(viewed.html === renderUpdatedPage());
+      for (const action of ["approve", "decline"] as const) {
+        const result = await approvalHttpResult({ ...args, action, seen: approvalSeenMoney(issued) });
+        assert.equal(result.status, 409);
+        assert.ok(result.html === renderUpdatedPage());
+      }
+      assert.ok(db.calls.every((sql) => sql.startsWith("SELECT")));
+      assert.equal(db.row().status, example.status);
+      assert.equal(db.row().sent_at, null);
+      assert.equal(db.row().approved_at, null);
+      assert.equal(db.row().declined_at, null);
+    });
+  }
+
   it("shows a notice and refuses a decision when a draft no longer matches the snapshot", async () => {
     const token = generateApprovalToken();
     const db = createApprovalDb({
       tokenHash: hashApprovalToken(token),
       expires_at: FUTURE,
       quote_id: QUOTE_ID,
-      payload: payload(),
+      payload: completeDraftPayload(),
       contractor_display_name: "Sam",
       contractor_trade: "plumbing",
       status: "draft_local",

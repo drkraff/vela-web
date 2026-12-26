@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { QuoteLineItemRow, QuoteRow } from "../routes/quotes-payload.js";
+import { SELECT_SNAPSHOT_FOR_QUOTE_SQL } from "./quote-snapshot.js";
 import {
   applyQuotePut,
   assertStatusTransition,
@@ -841,6 +842,7 @@ describe("applyQuotePut", () => {
   function mockDb(options: {
     quote?: QuoteRow | null;
     existingLines?: QuoteLineItemRow[];
+    snapshotPayload?: unknown;
     failOn?: "insert" | "delete";
   } = {}) {
     const calls: Array<{ sql: string; params: unknown[] | undefined }> = [];
@@ -855,6 +857,10 @@ describe("applyQuotePut", () => {
       }
       if (sql === SELECT_QUOTE_FOR_UPDATE_SQL) {
         return { rows: quote ? [quote] : [] };
+      }
+      if (sql === SELECT_SNAPSHOT_FOR_QUOTE_SQL) {
+        assert.deepEqual(params, [QUOTE_ID]);
+        return { rows: options.snapshotPayload === undefined ? [] : [{ payload: options.snapshotPayload }] };
       }
       if (sql.includes("FROM quote_line_items") && sql.includes("SELECT")) {
         return { rows: options.existingLines ?? [] };
@@ -1216,6 +1222,31 @@ describe("applyQuotePut", () => {
     }
   });
 
+  for (const source of ["stored", "replacement"]) {
+    it(`requires an incomplete approval link to be refreshed before marking priced ${source} lines sent`, async () => {
+      const line = { name: "Copper pipe", quantity: 2, unitPriceCents: 1500 };
+      const existingLines = source === "stored" ? [storedLine()] : [];
+      const body = source === "stored" ? { status: "sent" } : { status: "sent", lineItems: [line] };
+      const args = { quoteId: QUOTE_ID, contractorId: CONTRACTOR_ID, body };
+      for (const snapshotPayload of [
+        { totalCents: 0, lineItems: [{ ...line, unitPriceCents: null }] },
+        { totalCents: 0, lineItems: [{ ...line, unitPriceCents: 0 }] },
+        { totalCents: 0, lineItems: [] },
+        null,
+      ]) {
+        const db = mockDb({ existingLines, snapshotPayload });
+        const blocked = await applyQuotePut(db.queryFn, args);
+        assert.equal(blocked.status, 400);
+        if (blocked.status === 400) assert.match(blocked.json.error, /refresh.*approval link/i);
+        assert.ok(db.calls.every(({ sql }) => sql.startsWith("SELECT")));
+      }
+      const refreshed = mockDb({ existingLines, snapshotPayload: { totalCents: 3000, lineItems: [line] } });
+      const result = await applyQuotePut(refreshed.queryFn, args);
+      assert.equal(result.status, 200);
+      if (result.status === 200) assert.equal(result.json.quote.status, "sent");
+    });
+  }
+
   it("marks a draft sent without requiring or inventing customerPhone", async () => {
     for (const status of ["draft_local", "draft_queued", "ai_failed"]) {
       const { queryFn, calls } = mockDb({
@@ -1247,6 +1278,7 @@ describe("applyQuotePut", () => {
     const sentAt = new Date("2026-09-01T13:00:00.000Z");
     const { queryFn, calls } = mockDb({
       quote: quoteRow({ status: "sent", sent_at: sentAt, customer_phone: null }),
+      snapshotPayload: { totalCents: 0, lineItems: [] },
     });
     const outcome = await applyQuotePut(queryFn, {
       quoteId: QUOTE_ID,
@@ -1257,6 +1289,7 @@ describe("applyQuotePut", () => {
     if (outcome.status !== 200) return;
     assert.equal(outcome.json.quote.status, "sent");
     assert.equal(outcome.json.quote.sentAt, sentAt.toISOString());
+    assert.equal(calls.some((c) => c.sql === SELECT_SNAPSHOT_FOR_QUOTE_SQL), false);
     assert.equal(
       calls.some((c) => c.sql.startsWith("UPDATE quotes")),
       false,

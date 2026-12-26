@@ -50,6 +50,8 @@ import {
   type QuoteRoom,
 } from "./rooms.js";
 import { isUuid } from "./photos.js";
+import { parseSnapshotPayload } from "./approval-page.js";
+import { SELECT_SNAPSHOT_FOR_QUOTE_SQL } from "./quote-snapshot.js";
 import { quoteSendError } from "./send-readiness.js";
 import {
   coerceStoredQuantity,
@@ -934,6 +936,16 @@ export async function applyQuotePut(
     if (parsed.status === "sent") {
       const error = quoteSendError(effectiveLines);
       if (error) return { status: 400, json: { error } };
+      const snapshot = await queryFn(SELECT_SNAPSHOT_FOR_QUOTE_SQL, [args.quoteId]);
+      if (snapshot.rows.length > 0) {
+        const issued = parseSnapshotPayload((snapshot.rows[0] as { payload: unknown }).payload);
+        if (!issued || quoteSendError(issued.lineItems)) {
+          return {
+            status: 400,
+            json: { error: "Refresh the incomplete approval link before marking this quote sent" },
+          };
+        }
+      }
     }
     if (resolvedLines !== undefined || parsed.totalCents !== undefined) {
       const fromLines = totalCentsFromLineItems(effectiveLines);
