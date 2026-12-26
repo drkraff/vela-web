@@ -41,7 +41,7 @@ jobs:
         if: success() || failure()
         run: |
           pg_virtualenv -v 16 bash -eu -c '
-            export DATABASE_URL="postgresql://postgres@127.0.0.1:$PGPORT/postgres"
+            export DATABASE_URL="postgresql://$PGUSER@127.0.0.1:$PGPORT/$PGDATABASE"
             npm run test:integration --workspace=apps/backend
           ' | tee "$RUNNER_TEMP/integration.tap"
           grep -Eq '^# tests [1-9][0-9]*$' "$RUNNER_TEMP/integration.tap"
