@@ -30,7 +30,7 @@ function filesOnDisk(rootDir: string, suffix: string): string[] {
 }
 
 function quotedGlob(script: string, scriptName: string): string {
-  const match = script.match(/['"]([^'"]+\*[^'"]+)['"]/);
+  const match = script.match(/"([^"]+\*[^"]+)"/);
   assert.ok(
     match,
     `Quote the glob in apps/backend/package.json scripts.${scriptName} so Node expands ** and runs tests in subfolders. Current script: ${script}`,
@@ -55,8 +55,8 @@ describe("backend test globs", () => {
 
     assert.equal(nvmrc, "22.23.4");
     assert.equal(nodeVersionFile, "22.23.4");
-    assert.equal(pkg.engines?.node, ">=22.23.4 <23");
-    assert.equal(rootPkg.engines?.node, ">=22.23.4 <23");
+    assert.equal(pkg.engines?.node, ">=22.0.0 <23");
+    assert.equal(rootPkg.engines?.node, pkg.engines?.node);
     assert.equal(process.versions.node.split(".")[0], "22");
 
     const unitScript = pkg.scripts?.test ?? "";
@@ -72,12 +72,10 @@ describe("backend test globs", () => {
       filesOnDisk(path.join(backendRoot, "src/integration"), ".integration.ts"),
     );
     assert.ok(
-      (await nodeGlob(unitPattern)).some((file) => file === "src/quotes/nested/canary.test.ts"),
+      (await nodeGlob(unitPattern)).includes(path.join("src", "quotes", "nested", "canary.test.ts")),
     );
     assert.ok(
-      (await nodeGlob(integrationPattern)).some(
-        (file) => file === "src/integration/nested/canary.integration.ts",
-      ),
+      (await nodeGlob(integrationPattern)).includes(path.join("src", "integration", "nested", "canary.integration.ts")),
     );
   });
 });

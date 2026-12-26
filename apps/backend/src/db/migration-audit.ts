@@ -1,7 +1,5 @@
 /**
  * Migration files are append-only. Numbers are unique and contiguous.
- * CI runs this against origin/master so a duplicate like the 029 clash,
- * a gap, or an edit to an already-merged file fails before migrate.
  */
 
 import { execFileSync } from "node:child_process";
@@ -90,13 +88,13 @@ export function auditMigrations(args: {
     const contents = headByName.get(file.name);
     if (contents === undefined) {
       errors.push(
-        `${file.name} was removed, but it is already on origin/master. Applied migrations are append-only: add a new file instead of deleting this one.`,
+        `${file.name} was removed, but it is already on origin/main. Applied migrations are append-only: add a new file instead of deleting this one.`,
       );
       continue;
     }
     if (contents !== file.contents) {
       errors.push(
-        `${file.name} was edited, but it is already on origin/master. Applied migrations are append-only: add a new file instead of changing this one.`,
+        `${file.name} was edited, but it is already on origin/main. Applied migrations are append-only: add a new file instead of changing this one.`,
       );
     }
   }
@@ -113,27 +111,22 @@ function git(repoRoot: string, args: string[]): string {
 }
 
 export function resolveBaseRef(repoRoot: string): string {
-  const candidates = ["origin/master", "master"];
+  const candidates = ["origin/main", "main"];
   for (const ref of candidates) {
     try {
       const sha = git(repoRoot, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]).trim();
       if (sha) return ref;
     } catch {
-      // Try the next ref. CI fetches origin/master with fetch-depth: 0.
+      continue;
     }
   }
   throw new Error(
-    "Cannot compare migrations to origin/master. Fetch it with: git fetch origin master",
+    "Cannot compare migrations to origin/main. Fetch it with: git fetch origin main",
   );
 }
 
 export function readMigrationsFromGit(repoRoot: string, ref: string): MigrationFile[] {
-  let listed = "";
-  try {
-    listed = git(repoRoot, ["ls-tree", "-r", "--name-only", `${ref}:${MIGRATIONS_REL_DIR}`]);
-  } catch {
-    return [];
-  }
+  const listed = git(repoRoot, ["ls-tree", "-r", "--name-only", `${ref}:${MIGRATIONS_REL_DIR}`]);
   return listed
     .split("\n")
     .map((name) => name.trim())
@@ -151,7 +144,7 @@ export function readMigrationsFromDisk(dir: string): MigrationFile[] {
     .sort()
     .map((name) => ({
       name,
-      contents: readFileSync(path.join(dir, name), "utf8"),
+      contents: readFileSync(path.join(dir, name), "utf8").replace(/\r\n/g, "\n"),
     }));
 }
 
