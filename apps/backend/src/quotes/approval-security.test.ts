@@ -6,6 +6,7 @@ import express from "express";
 import { generateApprovalToken, hashApprovalToken } from "./approval-token.js";
 import { renderNotFoundPage } from "./approval-page.js";
 import { MARK_QUOTE_APPROVED_SQL, MARK_QUOTE_DECLINED_SQL } from "./approval-page.js";
+import { approvalSeenMoney } from "./customer-payload.js";
 import {
   APPROVAL_RATE_LIMIT_MAX,
   APPROVAL_RATE_LIMIT_MESSAGE,
@@ -277,10 +278,12 @@ describe("approval security headers and rate limit", () => {
       assert.match(approveHtml, new RegExp(`action="/q/${approveToken}/approve"`));
       assert.match(approveHtml, new RegExp(`action="/q/${approveToken}/decline"`));
 
+      const seen = approvalSeenMoney(approvalPayload);
       const approved = await postBrowserForm(
         `${server.url}/q/${approveToken}/approve`,
         origin,
         approvePageUrl,
+        seen,
       );
       const approvedHtml = await approved.text();
       assert.equal(approved.status, 200);
@@ -291,6 +294,7 @@ describe("approval security headers and rate limit", () => {
         `${server.url}/q/${declineToken}/decline`,
         origin,
         declinePageUrl,
+        seen,
       );
       const declinedHtml = await declined.text();
       assert.equal(declined.status, 200);
@@ -306,7 +310,7 @@ describe("approval security headers and rate limit", () => {
           "sec-fetch-mode": "navigate",
           "sec-fetch-dest": "document",
         },
-        body: "",
+        body: new URLSearchParams({ seen }),
       });
       const strippedHtml = await stripped.text();
       assert.equal(stripped.status, 200);
@@ -317,6 +321,15 @@ describe("approval security headers and rate limit", () => {
   });
 });
 
+const approvalPayload = {
+  customerPhone: null,
+  totalCents: 100,
+  clientSentence: null,
+  lineItems: [
+    { name: "Faucet", quantity: 1, unitPriceCents: 100, unit: null, roomName: null },
+  ],
+};
+
 function approvalRow(state: {
   quoteId: string;
   status: string;
@@ -326,14 +339,7 @@ function approvalRow(state: {
   return {
     expires_at: new Date("2026-10-07T00:00:00.000Z"),
     quote_id: state.quoteId,
-    payload: {
-      customerPhone: null,
-      totalCents: 100,
-      clientSentence: null,
-      lineItems: [
-        { name: "Faucet", quantity: 1, unitPriceCents: 100, unit: null, roomName: null },
-      ],
-    },
+    payload: approvalPayload,
     contractor_display_name: "Sam",
     contractor_trade: "plumbing",
     status: state.status,
@@ -343,7 +349,12 @@ function approvalRow(state: {
 }
 
 /** Headers a browser sends for this page's same-origin form under `same-origin` policy. */
-function postBrowserForm(url: string, origin: string, referrer: string): Promise<Response> {
+function postBrowserForm(
+  url: string,
+  origin: string,
+  referrer: string,
+  seen: string,
+): Promise<Response> {
   return fetch(url, {
     method: "POST",
     headers: {
@@ -355,6 +366,6 @@ function postBrowserForm(url: string, origin: string, referrer: string): Promise
       "sec-fetch-dest": "document",
       "sec-fetch-user": "?1",
     },
-    body: "",
+    body: new URLSearchParams({ seen }),
   });
 }
