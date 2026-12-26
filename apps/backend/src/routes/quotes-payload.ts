@@ -24,6 +24,7 @@ export type QuoteRow = {
   exclusions?: string | null;
   rooms: unknown;
   ai_failure_stage?: string | null;
+  issued_payload?: unknown;
 };
 
 export type QuoteLineItemRow = {
@@ -48,9 +49,13 @@ export type QuoteLineItemRow = {
 export const QUOTE_COLUMNS =
   "id, contractor_id, status, customer_phone, customer_name, job_title, total_cents, created_at, updated_at, sent_at, voice_job_id, is_archived, private_note, client_sentence, exclusions, rooms, ai_failure_stage";
 
+export const QUOTE_READ_COLUMNS = `${QUOTE_COLUMNS},
+  (SELECT s.payload FROM quote_snapshots s
+   WHERE s.quote_id = quotes.id AND s.contractor_id = quotes.contractor_id) AS issued_payload`;
+
 /** Active Quotes list (catalog GET analog). Default GET /quotes. */
 export function listQuotesSql(archived: boolean): string {
-  return `SELECT ${QUOTE_COLUMNS}
+  return `SELECT ${QUOTE_READ_COLUMNS}
        FROM quotes
        WHERE contractor_id = $1 AND is_archived = ${archived ? "TRUE" : "FALSE"}
        ORDER BY created_at DESC`;

@@ -5,6 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { QuoteLineItemRow, QuoteRow } from "../routes/quotes-payload.js";
 import { SELECT_SNAPSHOT_FOR_QUOTE_SQL } from "./quote-snapshot.js";
+import { SELECT_CONTRACTOR_BRAND_SQL } from "./send-quote.js";
 import {
   applyQuotePut,
   assertStatusTransition,
@@ -862,6 +863,10 @@ describe("applyQuotePut", () => {
         assert.deepEqual(params, [QUOTE_ID]);
         return { rows: options.snapshotPayload === undefined ? [] : [{ payload: options.snapshotPayload }] };
       }
+      if (sql === SELECT_CONTRACTOR_BRAND_SQL) {
+        assert.deepEqual(params, [CONTRACTOR_ID]);
+        return { rows: [{ currency_code: "USD", vat_percent: 8, country_code: "US" }] };
+      }
       if (sql.includes("FROM quote_line_items") && sql.includes("SELECT")) {
         return { rows: options.existingLines ?? [] };
       }
@@ -1224,7 +1229,7 @@ describe("applyQuotePut", () => {
 
   for (const source of ["stored", "replacement"]) {
     it(`requires an incomplete approval link to be refreshed before marking priced ${source} lines sent`, async () => {
-      const line = { name: "Copper pipe", quantity: 2, unitPriceCents: 1500 };
+      const line = { name: "Copper pipe", quantity: 2, unitPriceCents: 1500, unit: "foot" };
       const existingLines = source === "stored" ? [storedLine()] : [];
       const body = source === "stored" ? { status: "sent" } : { status: "sent", lineItems: [line] };
       const args = { quoteId: QUOTE_ID, contractorId: CONTRACTOR_ID, body };
@@ -1240,10 +1245,28 @@ describe("applyQuotePut", () => {
         if (blocked.status === 400) assert.match(blocked.json.error, /refresh.*approval link/i);
         assert.ok(db.calls.every(({ sql }) => sql.startsWith("SELECT")));
       }
-      const refreshed = mockDb({ existingLines, snapshotPayload: { totalCents: 3000, lineItems: [line] } });
+      const issued = { totalCents: 3000, lineItems: [line], currencyCode: "USD", vatPercent: 8, countryCode: "US" };
+      const refreshed = mockDb({ existingLines, snapshotPayload: issued });
       const result = await applyQuotePut(refreshed.queryFn, args);
       assert.equal(result.status, 200);
       if (result.status === 200) assert.equal(result.json.quote.status, "sent");
+      for (const change of [
+        { customerName: "Next recipient" }, { jobTitle: "Different job" },
+        { exclusions: "Disposal" }, { clientSentence: "Second floor" },
+        { lineItems: [{ ...line, name: "Changed item" }] },
+        { reviewed: { ...issued, vatPercent: 9 } },
+      ]) {
+        const db = mockDb({ existingLines, snapshotPayload: issued });
+        const outcome = await applyQuotePut(db.queryFn, { ...args, body: { ...body, ...change } });
+        assert.equal(outcome.status, 409);
+        assert.ok(db.calls.every(c => c.sql.startsWith("SELECT")));
+      }
+      const newRate = mockDb({ existingLines, snapshotPayload: { ...issued, vatPercent: 9 } });
+      assert.equal((await applyQuotePut(newRate.queryFn, args)).status, 409);
+      const internal = mockDb({ existingLines, snapshotPayload: issued });
+      assert.equal((await applyQuotePut(internal.queryFn, {
+        ...args, body: { ...body, privateNote: "Internal only" },
+      })).status, 200);
     });
   }
 

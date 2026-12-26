@@ -14,6 +14,8 @@ import { query, withTransaction } from "../db/connection.js";
 import pool from "../db/connection.js";
 import { runMigrations } from "../db/migrate.js";
 import { createQuotesRouter } from "../routes/quotes-router.js";
+import { approvalHttpResult } from "../quotes/approval-page.js";
+import type { CustomerQuotePayload } from "../quotes/customer-payload.js";
 import { errorHandler, requestIdMiddleware } from "../log/http.js";
 import {
   QUOTE_STATUS_LOCKED_ERROR,
@@ -130,6 +132,80 @@ describe("quote lifecycle guard", { concurrency: false }, () => {
 
   after(async () => {
     await pool.end();
+  });
+
+  it("retires the first customer's link and freezes the second customer's reviewed terms", async () => {
+    const contractorId = await insertContractor();
+    await query("UPDATE contractors SET country_code = 'US', currency_code = 'USD', vat_percent = 8 WHERE id = $1", [contractorId]);
+    const server = await listen(quotesApp());
+    const headers = { authorization: bearer(contractorId), "content-type": "application/json" };
+    try {
+      const created = await fetch(`${server.url}/quotes`, {
+        method: "POST", headers, body: JSON.stringify({ clientKey: randomUUID(), status: "draft_local" }),
+      });
+      assert.equal(created.status, 201);
+      const { quote } = await created.json() as QuoteBody;
+      const url = `${server.url}/quotes/${quote.id}`;
+      const put = (body: object) => fetch(url, { method: "PUT", headers, body: JSON.stringify(body) });
+      const send = (body: object) => fetch(`${url}/send`, {
+        method: "POST", headers, body: JSON.stringify({ linkOnly: true, ...body }),
+      });
+      const line = { name: "Installation", quantity: 1, unit: "job", unitPriceCents: 100000, roomName: null };
+      const first: CustomerQuotePayload = {
+        customerName: "Alex Smith", customerPhone: null, jobTitle: "Service", exclusions: "Paint",
+        clientSentence: "First floor only.", countryCode: "US", currencyCode: "USD", vatPercent: 8,
+        lineItems: [line], totalCents: 100000,
+      };
+      assert.equal((await put(first)).status, 200);
+      const issue = async (reviewed: CustomerQuotePayload, status: number, knownToken?: string) => {
+        const res = await send({ reviewed, knownToken });
+        assert.equal(res.status, status);
+        const data = await res.json() as { approvalUrl: string; customerQuote: CustomerQuotePayload };
+        assert.deepEqual(data.customerQuote, reviewed);
+        return new URL(data.approvalUrl).pathname.split("/").pop()!;
+      };
+      const view = (token: string) => approvalHttpResult({ token, now: new Date(), queryFn: query });
+      const decide = (token: string, seen?: string) => withTransaction(tx =>
+        approvalHttpResult({ token, now: new Date(), queryFn: tx, action: "approve", seen }));
+      const original = await issue(first, 201);
+      const initial = await view(original);
+      assert.match(initial.html, /\$1,080\.00/);
+      const priorSeen = initial.html.match(/name="seen" value="([^"]+)"/)?.[1];
+      assert.ok(priorSeen);
+      assert.equal((await put({ privateNote: "Internal only" })).status, 200);
+      assert.ok(await issue(first, 200, original) === original);
+      await query("UPDATE contractors SET vat_percent = 9 WHERE id = $1", [contractorId]);
+      assert.doesNotMatch((await view(original)).html, />Approve</);
+      const next = { ...first, customerName: "Jamie Jones", clientSentence: "Second floor only.", vatPercent: 9 };
+      assert.equal((await put(next)).status, 200);
+      assert.equal((await send({ reviewed: first, knownToken: original })).status, 409);
+      assert.equal((await put({ status: "sent", reviewed: first })).status, 409);
+      const replacement = await issue(next, 200, original);
+      assert.ok(replacement !== original);
+      const retired = await view(original);
+      assert.equal(retired.status, 404);
+      assert.doesNotMatch(retired.html, /Jamie|Second floor/);
+      assert.equal((await decide(original, priorSeen)).status, 404);
+      const current = await view(replacement);
+      assert.match(current.html, /Jamie Jones/);
+      assert.match(current.html, /\$1,090\.00/);
+      assert.doesNotMatch(current.html, /Alex Smith|Internal only/);
+      assert.equal((await decide(replacement)).status, 409);
+      assert.equal((await decide(replacement, priorSeen)).status, 409);
+      assert.equal((await put({ status: "sent", reviewed: first })).status, 409);
+      assert.equal((await put({ status: "sent", reviewed: next })).status, 200);
+      await query("UPDATE contractors SET vat_percent = 10 WHERE id = $1", [contractorId]);
+      assert.equal((await put({ status: "sent", reviewed: first })).status, 409);
+      assert.equal((await put({ status: "sent", reviewed: next })).status, 200);
+      const read = await (await fetch(url, { headers })).json() as { quote: { customerQuote: CustomerQuotePayload } };
+      assert.deepEqual(read.quote.customerQuote, next);
+      const list = await (await fetch(`${server.url}/quotes`, { headers })).json() as { quotes: typeof read.quote[] };
+      assert.deepEqual(list.quotes[0]?.customerQuote, next);
+      assert.match((await view(replacement)).html, /\$1,090\.00/);
+      assert.equal((await decide(replacement, current.html.match(/name="seen" value="([^"]+)"/)?.[1])).status, 200);
+    } finally {
+      await server.close();
+    }
   });
 
   it("saves a partial draft but blocks sharing and sent status until both valves are priced", async () => {

@@ -15,6 +15,7 @@ export interface QuotePhotoResponse {
 }
 
 export interface QuoteResponse {
+  customerQuote?: import("../quotes/customer-payload.js").CustomerQuotePayload | null;
   id: string;
   status: string;
   customerPhone: string | null;
