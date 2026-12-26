@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { api, ApiError } from "../api/client";
-import { buildDemoSeedData, useVelaStore } from "./use-vela-store";
+import { api, ApiError, mapServerQuoteToLocal } from "../api/client";
+import { toCustomerQuotePayload } from "../domain/quote-logic";
+import { buildDemoSeedData, checkPreparedShare, useVelaStore } from "./use-vela-store";
 import type { Quote } from "../types/models";
 
 let saved: Quote;
@@ -33,7 +34,13 @@ vi.mock("../db/vela-db", () => {
 });
 
 const store = useVelaStore.getState;
-const cached = "https://example.invalid/q/previous";
+const cached = "https://example.invalid/q/" + "a".repeat(43);
+function issued(customerQuote = toCustomerQuotePayload(saved, store().contractor)) {
+  return {
+    quoteId: "server", approvalUrl: cached, customerQuote, status: "draft_local",
+    sentAt: null, expiresAt: "2027-01-01T00:00:00Z",
+  };
+}
 function removePrice() {
   saved = { ...saved, updatedAt: "newer", localDirty: true,
     lineItems: saved.lineItems.map(line => ({ ...line, unitPriceCents: null })) };
@@ -47,9 +54,10 @@ beforeEach(() => {
   saved = { ...draft, serverId: "server", approvalUrl: cached,
     rooms: [], customerPhone: null, totalCents: 90000,
     lineItems: [{ ...draft.lineItems[0], quantity: 1, unitPriceCents: 90000, roomId: null }] };
-  useVelaStore.setState({ demoMode: false, quotes: [saved] });
+  useVelaStore.setState({ demoMode: false, quotes: [saved], contractor: buildDemoSeedData().contractor });
+  saved.customerQuote = toCustomerQuotePayload(saved, store().contractor);
   vi.spyOn(api, "updateQuote").mockImplementation(async () => ({ quote: { ...saved, id: "server" } }));
-  vi.spyOn(api, "sendQuote").mockRejectedValue(new ApiError(409, "Quote snapshot already exists"));
+  vi.spyOn(api, "sendQuote").mockImplementation(async (_id, body) => issued(body.reviewed));
 });
 
 afterEach(() => {
@@ -73,6 +81,11 @@ it.each([true, false])("blocks an incomplete cached draft before any handoff, de
 
 it("permits a confirmed existing link but never substitutes it for an unrelated conflict", async () => {
   await expect(prepare()).resolves.toMatchObject({ approvalUrl: cached });
+  expect(api.sendQuote).toHaveBeenCalledWith("server", expect.objectContaining({
+    knownToken: "a".repeat(43), reviewed: saved.customerQuote,
+  }));
+  vi.mocked(api.sendQuote).mockRejectedValueOnce(new ApiError(409, "Quote snapshot already exists"));
+  await expect(prepare()).rejects.toThrow("Quote snapshot already exists");
   vi.mocked(api.sendQuote).mockRejectedValue(new ApiError(409, "Quote cannot be sent"));
   await expect(prepare()).rejects.toThrow("Quote cannot be sent");
 });
@@ -91,9 +104,9 @@ it.each(["create", "update", "link"])("preserves an unpriced edit made during %s
       return { quote };
     });
   } else {
-    vi.mocked(api.sendQuote).mockImplementation(async () => {
+    vi.mocked(api.sendQuote).mockImplementation(async (_id, body) => {
       removePrice();
-      throw new ApiError(409, "Quote snapshot already exists");
+      return issued(body.reviewed);
     });
   }
   await expect(prepare()).rejects.toThrow(/price|changed/i);
@@ -130,7 +143,7 @@ it("confirms a priced quote on the server before freezing the draft locally", as
     return { quote: { status: "sent", sentAt: "2026-12-20T15:00:00Z" } };
   });
   await store().markQuoteSent(saved.localId, reviewed);
-  expect(api.updateQuote).toHaveBeenCalledWith("server", { status: "sent" });
+  expect(api.updateQuote).toHaveBeenCalledWith("server", { status: "sent", reviewed: reviewed.customerQuote });
   expect(saved.status).toBe("sent");
   expect(saved.sentAt).toBe("2026-12-20T15:00:00Z");
 });
@@ -173,6 +186,41 @@ it("preserves a missing price across an offline retry and never replays frozen m
   expect(retry).toBe(true);
   saved.lineItems[0].unitPriceCents = 90000;
   await store().processSyncQueue();
-  expect(api.updateQuote).toHaveBeenLastCalledWith("server", { status: "sent" });
+  expect(api.updateQuote).toHaveBeenLastCalledWith("server", { status: "sent", reviewed: saved.customerQuote });
   expect(retry).toBe(false);
+});
+
+it("requires an exact server confirmation rather than a previous recipient or a missing link", async () => {
+  const old = issued();
+  saved.customerName = "New Customer";
+  vi.mocked(api.sendQuote).mockResolvedValueOnce(old);
+  await expect(prepare()).rejects.toThrow(/changed/i);
+  vi.mocked(api.sendQuote).mockResolvedValueOnce({ ...issued(), approvalUrl: undefined });
+  await expect(prepare()).rejects.toThrow(/changed/i);
+  saved.customerName = old.customerQuote.customerName;
+  saved.serverRevision = "already-synced";
+  vi.mocked(api.updateQuote).mockClear();
+  await expect(prepare()).resolves.toMatchObject({ approvalUrl: cached });
+  expect(api.updateQuote).not.toHaveBeenCalled();
+});
+
+it("invalidates a prepared PDF, WhatsApp and sent confirmation when the tax setting changes", async () => {
+  const { quote } = await prepare();
+  useVelaStore.setState({ contractor: { ...store().contractor!, vatPercent: 9 } });
+  await expect(checkPreparedShare(quote)).rejects.toThrow(/changed/i);
+  await expect(store().markQuoteSent(saved.localId, quote)).rejects.toThrow(/changed/i);
+  expect(saved.status).toBe("draft_local");
+});
+
+it("hydrates the issued version on another device without inheriting a different customer's link", () => {
+  const customerQuote = { ...saved.customerQuote!, customerName: "Second Customer", vatPercent: 9 };
+  const raw = { ...saved, id: "server", customerQuote, status: "sent" };
+  const synced = mapServerQuoteToLocal(raw, saved);
+  expect(synced.approvalUrl).toBeNull();
+  expect(toCustomerQuotePayload(synced, null)).toEqual(customerQuote);
+  expect(mapServerQuoteToLocal({ ...raw, customerQuote: null }, saved).customerQuote).toBeNull();
+  const matching = { ...raw, customerQuote: saved.customerQuote };
+  expect(mapServerQuoteToLocal(matching, saved).approvalUrl).toBeNull();
+  expect(mapServerQuoteToLocal({ ...raw, customerQuote: undefined }, saved).customerQuote).toBeNull();
+  expect(mapServerQuoteToLocal(matching, { ...saved, status: "sent" }).approvalUrl).toBe(cached);
 });

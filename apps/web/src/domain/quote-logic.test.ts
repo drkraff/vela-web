@@ -12,6 +12,9 @@ import {
   countUnpricedLines,
   displayQuoteSubtitle,
   displayQuoteTitle,
+  frozenCustomerQuote,
+  frozenQuoteError,
+  frozenTotalLabel,
   needsFollowUp,
   previewPastedRates,
   provenanceCaption,
@@ -175,14 +178,69 @@ describe("quote logic invariants", () => {
   });
 
   it("duplicates a frozen quote into an unlocked local draft without photos", () => {
-    const sent = sampleQuote({ status: "sent", sentAt: "2026-10-01T00:00:00.000Z" });
+    const sent = sampleQuote({
+      status: "sent",
+      sentAt: "2026-10-01T00:00:00.000Z",
+      customerQuote: toCustomerQuotePayload(sampleQuote(), contractor),
+    });
     const copy = buildDuplicateDraft(sent);
     expect(copy.status).toBe("draft_local");
     expect(copy.serverId).toBeNull();
     expect(copy.sentAt).toBeNull();
     expect(copy.photos).toHaveLength(0);
+    expect(copy.customerQuote).toBeNull();
     expect(copy.customerName).toBe("Maria Alvarez");
     expect(copy.jobTitle).toBe("Kitchen + bath rough-in");
+  });
+
+  it("uses the sent recipient and tax for the quote list, detail and follow-up destinations", () => {
+    const original = toCustomerQuotePayload(sampleQuote(), { ...contractor, vatPercent: 8.25 });
+    const quote = sampleQuote({
+      status: "sent",
+      customerQuote: original,
+      customerName: "Changed name",
+      customerPhone: null,
+      jobTitle: "Changed job",
+      totalCents: 90000,
+    });
+    expect(displayQuoteTitle(quote)).toBe("Maria Alvarez");
+    expect(displayQuoteSubtitle(quote)).toBe("Kitchen + bath rough-in");
+    expect(frozenTotalLabel(quote)).toBe("$259.80");
+    expect(frozenQuoteError(quote)).toBeNull();
+    const saved = frozenCustomerQuote(quote)!;
+    expect(buildSmsHref(saved.customerPhone, "Hi")).toContain("sms:5550132044");
+    expect(buildWhatsAppHref(saved.customerPhone, "Hi", saved.countryCode))
+      .toBe("https://wa.me/15550132044?text=Hi");
+    const draft: Quote = { ...quote, status: "draft_local" };
+    expect(frozenCustomerQuote(draft)).toBeNull();
+    expect(toCustomerQuotePayload(draft, contractor).customerName).toBe("Changed name");
+  });
+
+  it("preserves history without guessing a missing currency or tax and rejects inconsistent snapshots", () => {
+    const quote = sampleQuote({ status: "approved" });
+    const original = toCustomerQuotePayload(sampleQuote(), contractor);
+    expect(displayQuoteTitle(quote)).toBe("Maria Alvarez");
+    expect(frozenTotalLabel(quote)).toBe("Subtotal 240.00");
+    expect(frozenQuoteError(quote)).toMatch(/unavailable/);
+    for (const customerQuote of [
+      { ...original, totalCents: 24001 },
+      { ...original, vatPercent: null },
+      { ...original, lineItems: [] },
+      { ...original, lineItems: [{ ...original.lineItems[0]!, quantity: 0 }] },
+    ]) {
+      expect(() => toCustomerQuotePayload({ ...quote, customerQuote }, contractor)).toThrow();
+    }
+  });
+
+  it("keeps the original customer allowlist when loading stored snapshots", () => {
+    const original = toCustomerQuotePayload(sampleQuote(), contractor);
+    const customerQuote = {
+      ...original,
+      privateNote: "Internal",
+      lineItems: original.lineItems.map((line) => ({ ...line, privateNote: "Internal" })),
+    };
+    const quote = sampleQuote({ status: "sent", customerQuote });
+    expect(toCustomerQuotePayload(quote, null)).toEqual(original);
   });
 
   it("flags follow-up after 3 days and computes local stats", () => {

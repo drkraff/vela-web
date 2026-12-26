@@ -21,7 +21,7 @@ import {
   registerHebrewFonts,
   reorderBidiLine,
 } from "./pdf-hebrew";
-import { quoteShareError, toCustomerQuotePayload } from "./quote-logic";
+import { isFrozenStatus, quoteShareError, toCustomerQuotePayload } from "./quote-logic";
 
 type Rgb = [number, number, number];
 
@@ -145,8 +145,10 @@ export function buildWhatsAppHref(
 }
 
 function shareablePayload(quote: Quote, contractor: ContractorProfile | null) {
-  const error = quoteShareError(quote.lineItems);
-  if (error) throw new Error(error);
+  if (!isFrozenStatus(quote.status)) {
+    const error = quoteShareError(quote.lineItems);
+    if (error) throw new Error(error);
+  }
   return toCustomerQuotePayload(quote, contractor);
 }
 
@@ -327,6 +329,7 @@ export async function buildCustomerQuotePdfDoc(
   isRtl: boolean;
   unicodeFontActive: boolean;
   filename: string;
+  shareTitle: string;
   renderedText: string[];
 }> {
   const payload = shareablePayload(quote, contractor);
@@ -1091,7 +1094,8 @@ export async function buildCustomerQuotePdfDoc(
     format,
     isRtl,
     unicodeFontActive,
-    filename: buildPdfFilename(quote),
+    filename: buildPdfFilename(payload),
+    shareTitle: payload.jobTitle || "Quote",
     renderedText,
   };
 }
@@ -1117,7 +1121,7 @@ export async function shareOrDownloadPdf(
   settings?: PdfSettings,
   beforeHandoff?: () => Promise<void>,
 ): Promise<"shared" | "downloaded"> {
-  const { doc, filename } = await buildCustomerQuotePdfDoc(
+  const { doc, filename, shareTitle } = await buildCustomerQuotePdfDoc(
     quote,
     contractor,
     approvalUrl,
@@ -1134,7 +1138,7 @@ export async function shareOrDownloadPdf(
     navigator.canShare({ files: [file] })
   ) {
     await navigator.share({
-      title: quote.jobTitle || "Quote",
+      title: shareTitle,
       text: buildQuoteShareMessage(quote, contractor, approvalUrl),
       files: [file],
     });

@@ -9,6 +9,7 @@ import {
   setStoredTokens,
 } from "../api/client";
 import { getStarterCatalogForTrade } from "../data/starter-catalog";
+import { sameCustomerQuote } from "../domain/customer-version";
 import { clearAllLocalData, velaDb } from "../db/vela-db";
 import { buildDuplicateDraft, isFrozenStatus, quoteShareError, quoteTotalCents, toCustomerQuotePayload } from "../domain/quote-logic";
 import type {
@@ -357,6 +358,11 @@ export function buildDemoSeedData(): {
     },
   ];
 
+  for (const quote of quotes) {
+    if (isFrozenStatus(quote.status)) {
+      quote.customerQuote = toCustomerQuotePayload({ ...quote, status: "draft_local" }, contractor);
+    }
+  }
   return { contractor, quotes, catalog, rateCard };
 }
 
@@ -440,11 +446,13 @@ interface VelaState {
 let syncSingleFlight: Promise<void> | null = null;
 let networkListenersBound = false;
 
-export function shareKey(quote: Quote) {
-  return JSON.stringify([quote.localId, toCustomerQuotePayload(quote, null)]);
+function shareKey(quote: Quote) {
+  return JSON.stringify([quote.localId, toCustomerQuotePayload({ ...quote, status: "draft_local" }, null)]);
 }
 
-export async function currentShareDraft(localId: string, reviewed?: Quote): Promise<Quote> {
+const reviewAgain = "Quote changed. Review it again before sharing.";
+
+async function currentShareDraft(localId: string, reviewed?: Quote): Promise<Quote> {
   const latest = await velaDb.quotes.get(localId);
   if (!latest) throw new Error("Quote not found");
   const error = quoteShareError(latest.lineItems);
@@ -456,11 +464,24 @@ export async function currentShareDraft(localId: string, reviewed?: Quote): Prom
   return latest;
 }
 
+export function preparedFor(quote: Quote, reviewed: Quote, profile: ContractorProfile | null) {
+  return quote.localId === reviewed.localId && Boolean(reviewed.approvalUrl) &&
+    quote.approvalUrl === reviewed.approvalUrl &&
+    sameCustomerQuote(quote.customerQuote, reviewed.customerQuote) &&
+    sameCustomerQuote(toCustomerQuotePayload(quote, profile), reviewed.customerQuote);
+}
+
+export async function checkPreparedShare(reviewed: Quote) {
+  const draft = await currentShareDraft(reviewed.localId, reviewed);
+  if (!preparedFor(draft, reviewed, useVelaStore.getState().contractor)) throw new Error(reviewAgain);
+  return draft;
+}
+
 function toPutBody(quote: Quote) {
   if (quote.status === "sent") {
     const error = quoteShareError(quote.lineItems);
     if (error) throw new Error(error);
-    return { status: "sent" };
+    return { status: "sent", reviewed: quote.customerQuote ?? undefined };
   }
   return {
     status: "draft_local",
@@ -1216,11 +1237,15 @@ export const useVelaStore = create<VelaState>((set, get) => {
     },
 
     mintApprovalLinkAndSend: async (localId, { reviewed }) => {
+      const profile = get().contractor;
       if (syncSingleFlight) await syncSingleFlight;
       const draft = await currentShareDraft(localId, reviewed);
-      let approvalUrl = draft.approvalUrl;
+      const expected = toCustomerQuotePayload(draft, profile);
+      let approvalUrl: string;
+      let customerQuote = expected;
       if (get().demoMode) {
-        approvalUrl = `${window.location.origin}/q/demo-${localId}`;
+        approvalUrl = sameCustomerQuote(expected, draft.customerQuote) && draft.approvalUrl
+          ? draft.approvalUrl : `${window.location.origin}/q/demo-${crypto.randomUUID()}`;
       } else {
         let serverId = draft.serverId;
         if (!serverId) {
@@ -1233,41 +1258,56 @@ export const useVelaStore = create<VelaState>((set, get) => {
           await velaDb.quotes.update(localId, { serverId });
           await currentShareDraft(localId, draft);
         }
-        const updated = await api.updateQuote(serverId, toPutBody(draft));
-        await velaDb.transaction("rw", velaDb.quotes, async () => {
-          const latest = await currentShareDraft(localId, draft);
-          const mapped = mapServerQuoteToLocal(updated.quote, latest);
-          if (shareKey(mapped) !== shareKey(draft)) throw new Error("Quote changed. Review before sharing.");
-          await velaDb.quotes.put(mapped);
-        });
-        await currentShareDraft(localId, draft);
-        try {
-          const result = await api.sendQuote(serverId, { linkOnly: true, customerPhone: draft.customerPhone });
-          approvalUrl = result.approvalUrl ?? approvalUrl;
-        } catch (err) {
-          if (!(err instanceof ApiError && err.status === 409 &&
-              err.message === "Quote snapshot already exists" && approvalUrl)) throw err;
+        if (draft.localDirty || !draft.serverRevision || !draft.serverId) {
+          const updated = await api.updateQuote(serverId, toPutBody(draft));
+          await velaDb.transaction("rw", velaDb.quotes, async () => {
+            const latest = await currentShareDraft(localId, draft);
+            const mapped = mapServerQuoteToLocal(updated.quote, latest);
+            if (shareKey(mapped) !== shareKey(draft)) throw new Error(reviewAgain);
+            await velaDb.quotes.put(mapped);
+          });
         }
+        const latest = await currentShareDraft(localId, draft);
+        if (!sameCustomerQuote(expected, toCustomerQuotePayload(latest, get().contractor))) {
+          throw new Error(reviewAgain);
+        }
+        const knownToken = draft.approvalUrl?.match(/\/q\/([a-zA-Z0-9_-]{43})$/)?.[1];
+        const result = await api.sendQuote(serverId, {
+          linkOnly: true, customerPhone: draft.customerPhone, reviewed: expected, knownToken,
+        });
+        if (result.quoteId !== serverId || !result.approvalUrl || !result.customerQuote ||
+            !sameCustomerQuote(expected, result.customerQuote)) throw new Error(reviewAgain);
+        approvalUrl = result.approvalUrl;
+        customerQuote = result.customerQuote;
       }
-      if (!approvalUrl) throw new Error("Approval link unavailable on this device.");
-      await velaDb.quotes.update(localId, { approvalUrl });
+      await velaDb.transaction("rw", velaDb.quotes, async () => {
+        const latest = await currentShareDraft(localId, draft);
+        if (!sameCustomerQuote(customerQuote, toCustomerQuotePayload(latest, get().contractor))) {
+          throw new Error(reviewAgain);
+        }
+        await velaDb.quotes.update(localId, { approvalUrl, customerQuote });
+      });
       await reloadFromDb();
-      return { approvalUrl, quote: await currentShareDraft(localId, draft) };
+      return { approvalUrl, quote: await checkPreparedShare({ ...draft, approvalUrl, customerQuote }) };
     },
 
     markQuoteSent: async (localId, reviewed) => {
       if (syncSingleFlight) await syncSingleFlight;
       const draft = await currentShareDraft(localId, reviewed);
+      if (!preparedFor(draft, reviewed ?? draft, get().contractor)) throw new Error(reviewAgain);
       let sentAt = new Date().toISOString();
       if (!get().demoMode) {
         if (!draft.serverId || draft.localDirty) throw new Error("Prepare the latest quote before marking sent.");
-        const result = await api.updateQuote(draft.serverId, { status: "sent" });
+        const result = await api.updateQuote(draft.serverId, { status: "sent", reviewed: draft.customerQuote });
         if (result.quote.status !== "sent") throw new Error("Could not confirm sent status.");
         sentAt = String(result.quote.sentAt ?? sentAt);
       }
       await velaDb.transaction("rw", velaDb.quotes, async () => {
         await currentShareDraft(localId, draft);
-        await velaDb.quotes.update(localId, { status: "sent", sentAt, updatedAt: sentAt });
+        await velaDb.quotes.update(localId, {
+          status: "sent", sentAt, updatedAt: sentAt,
+          customerQuote: draft.customerQuote, approvalUrl: draft.approvalUrl,
+        });
       });
       await reloadFromDb();
     },

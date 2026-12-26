@@ -9,6 +9,7 @@ import {
   shareOrDownloadPdf,
 } from "./share";
 import { DEFAULT_PDF_SETTINGS, type PdfSettings } from "./pdf-settings";
+import { toCustomerQuotePayload } from "./quote-logic";
 import { containsHebrew, reorderBidiLine } from "./pdf-hebrew";
 import type { ContractorProfile, Quote, QuoteLineItem } from "../types/models";
 
@@ -60,8 +61,8 @@ function makeLine(overrides: Partial<QuoteLineItem> = {}): QuoteLineItem {
   };
 }
 
-function makeQuote(overrides: Partial<Quote> = {}): Quote {
-  return {
+function makeQuote(overrides: Partial<Quote> = {}, profile = usContractor): Quote {
+  const quote: Quote = {
     localId: "abc12345-local-id",
     serverId: "9f8e7d6c-server-id",
     clientKey: "ck-1",
@@ -94,11 +95,17 @@ function makeQuote(overrides: Partial<Quote> = {}): Quote {
     ],
     ...overrides,
   };
+  if (quote.status === "sent" && !("customerQuote" in overrides)) {
+    quote.customerQuote = toCustomerQuotePayload({ ...quote, status: "draft_local" }, profile);
+  }
+  return quote;
 }
 
 describe("customer sharing", () => {
   function installation(valvePrice: number | null) {
     return makeQuote({
+      status: "draft_local",
+      sentAt: null,
       totalCents: 83000,
       lineItems: [
         makeLine({ name: "Installation", unit: "job", unitPriceCents: 83000 }),
@@ -118,6 +125,57 @@ describe("customer sharing", () => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
+  });
+
+  it("keeps the sent recipient, work and taxed USD total after the profile and local fields change", async () => {
+    const original = makeQuote({}, { ...usContractor, vatPercent: 8.25 });
+    const quote = {
+      ...original,
+      customerName: "Changed Customer",
+      customerPhone: "5550001000",
+      jobTitle: "Changed Title",
+      clientSentence: "Changed Scope",
+      exclusions: "Changed Exclusions",
+      lineItems: [makeLine({ name: "Changed Item", unitPriceCents: null })],
+      totalCents: 0,
+    };
+    const pdf = await buildCustomerQuotePdfDoc(quote, ilContractor, null, DEFAULT_PDF_SETTINGS);
+    const text = pdf.renderedText.join("\n");
+    expect(pdf.filename).toBe("jordan-miller.pdf");
+    expect(pdf.format).toBe("letter");
+    for (const expected of ["Jordan Miller", "(555) 010-9988", "Water heater replacement",
+      "Includes haul-away", "Permit fees", "$1,450.00", "$119.63", "$1,569.63"]) {
+      expect(text).toContain(expected);
+    }
+    expect(text).not.toMatch(/Changed|5550001000|₪/);
+    for (const message of [buildQuoteShareMessage, buildFollowUpMessage]) {
+      const body = message(quote, ilContractor, null);
+      expect(body).toContain("Hi Jordan");
+      expect(body).toContain("Main bathroom & water heater upgrade");
+      expect(body).toContain("$1,569.63");
+    }
+    const share = vi.fn();
+    vi.stubGlobal("navigator", { canShare: () => true, share });
+    await shareOrDownloadPdf(quote, ilContractor, null);
+    expect(share).toHaveBeenCalledWith(expect.objectContaining({
+      title: "Main bathroom & water heater upgrade",
+      text: expect.stringContaining("$1,569.63"),
+    }));
+  });
+
+  it("blocks PDF and messages without the original version or with missing snapshot prices", async () => {
+    const share = vi.fn();
+    vi.stubGlobal("navigator", { canShare: () => true, share });
+    const missing = makeQuote({ customerQuote: null });
+    const incomplete = makeQuote({ lineItems: [makeLine({ unitPriceCents: null })] });
+    incomplete.lineItems = [makeLine()];
+    for (const quote of [missing, incomplete]) {
+      expect(() => buildQuoteShareMessage(quote, usContractor, null)).toThrow();
+      expect(() => buildFollowUpMessage(quote, usContractor, null)).toThrow();
+      await expect(buildCustomerQuotePdf(quote, usContractor, null)).rejects.toThrow();
+      await expect(shareOrDownloadPdf(quote, usContractor, null)).rejects.toThrow();
+    }
+    expect(share).not.toHaveBeenCalled();
   });
 
   it("blocks the partial $830 quote before generating a PDF, message or browser action", async () => {
@@ -286,7 +344,7 @@ describe("quote PDF v1 generation", () => {
       ],
       clientSentence: "כולל התקנה תקנית והפעלה.",
       exclusions: "לא כולל עבודות גבס.",
-    });
+    }, ilContractor);
 
     const settings: PdfSettings = {
       ...DEFAULT_PDF_SETTINGS,
@@ -321,7 +379,7 @@ describe("quote PDF v1 generation", () => {
   it("shows Osek Patur tax status label when IL VAT is 0%", async () => {
     const osekContractor: ContractorProfile = { ...ilContractor, vatPercent: 0 };
     const result = await buildCustomerQuotePdfDoc(
-      makeQuote({ customerName: "Yossi Levi" }),
+      makeQuote({ customerName: "Yossi Levi" }, osekContractor),
       osekContractor,
       null,
       {

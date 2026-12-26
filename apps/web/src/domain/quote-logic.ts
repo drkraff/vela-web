@@ -1,12 +1,15 @@
 import type {
   ContractorProfile,
+  CustomerQuotePayload,
   PriceSource,
   QuantitySource,
   Quote,
   QuoteLineItem,
   QuoteStatus,
 } from "../types/models";
-import { formatQuantity, POSTGRES_INTEGER_MAX } from "./money";
+import { computeTaxTotals, formatMoneyCents, formatQuantity, POSTGRES_INTEGER_MAX } from "./money";
+
+export type { CustomerQuotePayload } from "../types/models";
 
 export const FOLLOW_UP_AFTER_DAYS = 3;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -109,7 +112,7 @@ export function hasInvalidSharePrice(line: Pick<QuoteLineItem, "unitPriceCents">
   return cents == null || !Number.isInteger(cents) || cents <= 0 || cents > POSTGRES_INTEGER_MAX;
 }
 
-type ShareLine = Pick<QuoteLineItem, "optionRole" | "unitPriceCents">;
+type ShareLine = { unitPriceCents: number | null; optionRole?: QuoteLineItem["optionRole"] };
 
 export function countUnpricedLines(lines: readonly ShareLine[]): number {
   return lines.filter((line) => line.optionRole !== "alt" && hasInvalidSharePrice(line)).length;
@@ -125,28 +128,80 @@ export function quoteShareError(lines: readonly ShareLine[]): string | null {
   return null;
 }
 
+function nullableText(value: unknown): boolean {
+  return value === null || typeof value === "string";
+}
+
+export function frozenCustomerQuote(quote: Quote): CustomerQuotePayload | null {
+  const payload = quote.customerQuote;
+  if (!isFrozenStatus(quote.status) || !payload) return null;
+  const { currencyCode, countryCode, totalCents, vatPercent, lineItems } = payload;
+  if (
+    (currencyCode !== "USD" && currencyCode !== "ILS") ||
+    (countryCode !== "US" && countryCode !== "IL" && countryCode !== null) ||
+    vatPercent == null || !Number.isFinite(vatPercent) || vatPercent < 0 || vatPercent > 100 ||
+    !Number.isInteger(totalCents) || totalCents < 0 || totalCents > POSTGRES_INTEGER_MAX ||
+    ![payload.customerName, payload.customerPhone, payload.jobTitle, payload.clientSentence, payload.exclusions].every(nullableText) ||
+    !Array.isArray(lineItems) || !lineItems.every((line) =>
+      line && typeof line.name === "string" && line.name.trim() &&
+      Number.isFinite(line.quantity) && line.quantity > 0 &&
+      nullableText(line.unit) && nullableText(line.roomName) && !("optionRole" in line)
+    )
+  ) return null;
+  return payload;
+}
+
+export function frozenQuoteError(quote: Quote): string | null {
+  if (!isFrozenStatus(quote.status)) return null;
+  const snapshot = frozenCustomerQuote(quote);
+  if (!snapshot) return "The original customer version is unavailable. Duplicate to review and share a new quote.";
+  const error = quoteShareError(snapshot.lineItems);
+  if (error) return error;
+  if (snapshot.lineItems.reduce((sum, line) => sum + lineTotalCents(line), 0) !== snapshot.totalCents) {
+    return "The saved total does not match the items. Duplicate to review and share a new quote.";
+  }
+  return null;
+}
+
+export function frozenTotalLabel(quote: Quote): string {
+  const snapshot = frozenCustomerQuote(quote);
+  if (!snapshot) return `Subtotal ${(quote.totalCents / 100).toFixed(2)}`;
+  const totals = computeTaxTotals(snapshot.totalCents, snapshot.vatPercent);
+  return formatMoneyCents(totals.totalCents, snapshot.currencyCode);
+}
+
+function displayFields(quote: Quote) {
+  const snapshot = frozenCustomerQuote(quote);
+  const rooms = snapshot
+    ? [...new Set(snapshot.lineItems.map((line) => line.roomName).filter(Boolean))]
+    : quote.rooms.map((room) => room.name);
+  return { customer: snapshot ?? quote, rooms };
+}
+
 export function displayQuoteTitle(quote: Quote): string {
-  if (quote.customerName?.trim()) return quote.customerName.trim();
-  if (quote.jobTitle?.trim()) return quote.jobTitle.trim();
-  if (quote.customerPhone?.trim()) return quote.customerPhone.trim();
-  if (quote.rooms.length > 0) return quote.rooms.map((r) => r.name).join(" + ");
-  if (quote.lineItems.length > 0) return quote.lineItems[0]!.name;
+  const { customer, rooms } = displayFields(quote);
+  if (customer.customerName?.trim()) return customer.customerName.trim();
+  if (customer.jobTitle?.trim()) return customer.jobTitle.trim();
+  if (customer.customerPhone?.trim()) return customer.customerPhone.trim();
+  if (rooms.length > 0) return rooms.join(" + ");
+  if (customer.lineItems.length > 0) return customer.lineItems[0]!.name;
   return "New quote";
 }
 
 export function displayQuoteSubtitle(quote: Quote): string {
+  const { customer, rooms } = displayFields(quote);
   const hasExplicitTitle = Boolean(
-    quote.customerName?.trim() || quote.jobTitle?.trim() || quote.customerPhone?.trim(),
+    customer.customerName?.trim() || customer.jobTitle?.trim() || customer.customerPhone?.trim(),
   );
-  if (quote.jobTitle?.trim() && quote.customerName?.trim()) {
-    return quote.jobTitle.trim();
+  if (customer.jobTitle?.trim() && customer.customerName?.trim()) {
+    return customer.jobTitle.trim();
   }
-  if (hasExplicitTitle && quote.rooms.length > 0) {
-    return quote.rooms.map((r) => r.name).join(" + ");
+  if (hasExplicitTitle && rooms.length > 0) {
+    return rooms.join(" + ");
   }
-  if (quote.lineItems.length > 0) {
-    const first = quote.lineItems[0]!.name;
-    const more = quote.lineItems.length - 1;
+  if (customer.lineItems.length > 0) {
+    const first = customer.lineItems[0]!.name;
+    const more = customer.lineItems.length - 1;
     return more > 0 ? `${first} + ${more} more` : first;
   }
   if (quote.status === "ai_processing") return "Building from your recording…";
@@ -171,25 +226,6 @@ export function daysSinceSent(quote: Quote, nowMs = Date.now()): number | null {
   return Math.max(0, Math.floor((nowMs - sentMs) / DAY_MS));
 }
 
-export interface CustomerQuotePayload {
-  customerPhone: string | null;
-  customerName: string | null;
-  jobTitle: string | null;
-  totalCents: number;
-  clientSentence: string | null;
-  exclusions: string | null;
-  currencyCode: "USD" | "ILS";
-  vatPercent: number | null;
-  countryCode: "US" | "IL" | null;
-  lineItems: Array<{
-    name: string;
-    quantity: number;
-    unitPriceCents: number | null;
-    unit: string | null;
-    roomName: string | null;
-  }>;
-}
-
 /**
  * Strict customer allowlist: NEVER includes privateNote, photos, priceSource,
  * quantitySource, or unselected alternate lines.
@@ -198,6 +234,21 @@ export function toCustomerQuotePayload(
   quote: Quote,
   contractor: ContractorProfile | null,
 ): CustomerQuotePayload {
+  if (isFrozenStatus(quote.status)) {
+    const error = frozenQuoteError(quote);
+    if (error) throw new Error(error);
+    const {
+      customerPhone, customerName, jobTitle, totalCents, clientSentence, exclusions,
+      currencyCode, vatPercent, countryCode, lineItems,
+    } = quote.customerQuote!;
+    return {
+      customerPhone, customerName, jobTitle, totalCents, clientSentence, exclusions,
+      currencyCode, vatPercent, countryCode,
+      lineItems: lineItems.map(({ name, quantity, unitPriceCents, unit, roomName }) => ({
+        name, quantity, unitPriceCents, unit, roomName,
+      })),
+    };
+  }
   const roomMap = new Map(quote.rooms.map((r) => [r.id, r.name]));
   const customerLines = quote.lineItems
     .filter((l) => l.optionRole !== "alt")
@@ -273,6 +324,7 @@ export function buildDuplicateDraft(source: Quote): Quote {
     lineItems,
     photos: [], // Photos are never copied on duplicate
     failureStage: null,
+    customerQuote: null,
     approvalUrl: null,
     followedUpAt: null,
     followUpDismissed: false,

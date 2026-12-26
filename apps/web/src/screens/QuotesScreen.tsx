@@ -20,9 +20,11 @@ import {
   daysSinceSent,
   displayQuoteSubtitle,
   displayQuoteTitle,
+  frozenCustomerQuote,
+  frozenQuoteError,
+  frozenTotalLabel,
   isFrozenStatus,
   needsFollowUp,
-  quoteShareError,
 } from "../domain/quote-logic";
 import { buildFollowUpMessage, buildSmsHref, buildWhatsAppHref } from "../domain/share";
 import { useVelaStore } from "../store/use-vela-store";
@@ -106,7 +108,7 @@ export function QuotesScreen() {
   const deadLetterCount = syncQueue.filter((i) => i.status === "dead_letter").length;
 
   const followUpQuotes = useMemo(
-    () => quotes.filter((q) => needsFollowUp(q) && !quoteShareError(q.lineItems)),
+    () => quotes.filter((q) => needsFollowUp(q) && !frozenQuoteError(q)),
     [quotes],
   );
   const visibleQuotes = useMemo(() => {
@@ -256,6 +258,7 @@ export function QuotesScreen() {
         ) : (
           visibleQuotes.map((q) => {
             const sentDays = daysSinceSent(q);
+            const snapshot = frozenCustomerQuote(q);
             const canHardDelete =
               !q.serverId && q.status === "draft_local" && q.lineItems.length === 0;
             const isMenuOpen = menuQuoteId === q.localId;
@@ -287,7 +290,7 @@ export function QuotesScreen() {
                       className="flex flex-col items-end gap-1 text-right"
                     >
                       <span className="text-[16px] font-bold text-white tabular-nums">
-                        {formatMoneyCents(q.totalCents, currency)}
+                        {isFrozenStatus(q.status) ? frozenTotalLabel(q) : formatMoneyCents(q.totalCents, currency)}
                       </span>
                       <StatusBadge status={q.status} />
                     </button>
@@ -309,14 +312,14 @@ export function QuotesScreen() {
                 </div>
 
                 {/* Follow-up actions */}
-                {tab === "followup" && (
+                {tab === "followup" && snapshot && (
                   <div className="space-y-2 border-t border-vela-border px-4 py-3">
                     <div className="grid grid-cols-2 gap-2">
                       <button
                         type="button"
                         onClick={() => {
                           const msg = buildFollowUpMessage(q, contractor, q.approvalUrl ?? null);
-                          window.location.href = buildSmsHref(q.customerPhone, msg);
+                          window.location.href = buildSmsHref(snapshot.customerPhone, msg);
                           void snoozeFollowUp(q.localId);
                           setToast("Follow-up opened · snoozed 3 days");
                         }}
@@ -327,9 +330,9 @@ export function QuotesScreen() {
                       </button>
                       <a
                         href={buildWhatsAppHref(
-                          q.customerPhone,
+                          snapshot.customerPhone,
                           buildFollowUpMessage(q, contractor, q.approvalUrl ?? null),
-                          contractor?.countryCode ?? null,
+                          snapshot.countryCode,
                         )}
                         target="_blank"
                         rel="noopener noreferrer"

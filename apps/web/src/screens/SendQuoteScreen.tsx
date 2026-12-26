@@ -10,7 +10,7 @@ import {
   isIOSDevice,
   shareOrDownloadPdf,
 } from "../domain/share";
-import { currentShareDraft, shareKey, useVelaStore } from "../store/use-vela-store";
+import { checkPreparedShare, preparedFor, useVelaStore } from "../store/use-vela-store";
 import type { Quote } from "../types/models";
 
 export function SendQuoteScreen() {
@@ -42,7 +42,7 @@ export function SendQuoteScreen() {
   if (quote.status === "ai_processing") return <Navigate to={`/building/${quote.localId}`} replace />;
   if (quoteShareError(quote.lineItems)) return <Navigate to={`/draft/${quote.localId}`} replace />;
   const currentQuote = quote;
-  const ready = prepared && shareKey(prepared.quote) === shareKey(quote) ? prepared : null;
+  const ready = prepared && preparedFor(quote, prepared.quote, contractor) ? prepared : null;
   const currency = contractor?.currencyCode ?? "USD";
   const subtotalCents = quoteTotalCents(currentQuote.lineItems);
   const totals = computeTaxTotals(subtotalCents, contractor?.vatPercent ?? 0);
@@ -71,8 +71,8 @@ export function SendQuoteScreen() {
     setBusy("text");
     try {
       const { quote, approvalUrl } = await prepareShare();
-      const body = buildQuoteShareMessage(quote, contractor, approvalUrl);
-      window.location.href = buildSmsHref(quote.customerPhone, body);
+      const body = buildQuoteShareMessage({ ...quote, status: "sent" }, contractor, approvalUrl);
+      window.location.href = buildSmsHref(quote.customerQuote!.customerPhone, body);
       setPrepared({ quote });
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not prepare quote link.");
@@ -87,8 +87,8 @@ export function SendQuoteScreen() {
     const popup = !isIOSDevice() ? window.open("", "_blank") : null;
     try {
       const { quote, approvalUrl } = await prepareShare();
-      const body = buildQuoteShareMessage(quote, contractor, approvalUrl);
-      const href = buildWhatsAppHref(quote.customerPhone, body, contractor?.countryCode ?? null);
+      const body = buildQuoteShareMessage({ ...quote, status: "sent" }, contractor, approvalUrl);
+      const href = buildWhatsAppHref(quote.customerQuote!.customerPhone, body, quote.customerQuote!.countryCode);
       if (popup && !popup.closed) {
         popup.opener = null;
         popup.location.href = href;
@@ -126,8 +126,8 @@ export function SendQuoteScreen() {
     setBusy("pdf");
     try {
       const { quote, approvalUrl } = await prepareShare();
-      const result = await shareOrDownloadPdf(quote, contractor, approvalUrl, undefined, async () => {
-        await currentShareDraft(quote.localId, quote);
+      const result = await shareOrDownloadPdf({ ...quote, status: "sent" }, contractor, approvalUrl, undefined, async () => {
+        await checkPreparedShare(quote);
       });
       setToast(result === "shared" ? "PDF shared" : "PDF downloaded");
       setPrepared({ quote });
@@ -246,7 +246,7 @@ export function SendQuoteScreen() {
               onClick={async () => {
                 if (!ready.whatsapp) return;
                 try {
-                  await currentShareDraft(currentQuote.localId, ready.quote);
+                  await checkPreparedShare(ready.quote);
                   window.location.href = ready.whatsapp;
                   setPrepared({ quote: ready.quote });
                 } catch (err) {
