@@ -18,21 +18,31 @@ const API_BASE = (import.meta.env.VITE_API_URL as string | undefined)?.replace(/
 const ACCESS_KEY = "vela_access_token";
 const REFRESH_KEY = "vela_refresh_token";
 
-export function getStoredTokens(): { accessToken: string | null; refreshToken: string | null } {
+type StoredTokens = { accessToken: string | null; refreshToken: string | null };
+type AuthSession = { tokens: StoredTokens; refreshInFlight?: Promise<void> };
+let activeSession: AuthSession | null = null;
+
+export function getStoredTokens(): StoredTokens {
   return {
     accessToken: localStorage.getItem(ACCESS_KEY),
     refreshToken: localStorage.getItem(REFRESH_KEY),
   };
 }
 
-export function setStoredTokens(accessToken: string, refreshToken: string): void {
+function writeStoredTokens(accessToken: string, refreshToken: string): void {
   localStorage.setItem(ACCESS_KEY, accessToken);
   localStorage.setItem(REFRESH_KEY, refreshToken);
+}
+
+export function setStoredTokens(accessToken: string, refreshToken: string): void {
+  writeStoredTokens(accessToken, refreshToken);
+  activeSession = null;
 }
 
 export function clearStoredTokens(): void {
   localStorage.removeItem(ACCESS_KEY);
   localStorage.removeItem(REFRESH_KEY);
+  activeSession = null;
 }
 
 export class ApiError extends Error {
@@ -43,54 +53,80 @@ export class ApiError extends Error {
   }
 }
 
-let refreshInFlight: Promise<string | null> | null = null;
 let onUnauthorizedCallback: (() => void) | null = null;
 
 export function registerUnauthorizedHandler(fn: () => void): void {
   onUnauthorizedCallback = fn;
 }
 
-async function refreshAccessToken(): Promise<string | null> {
-  const { refreshToken } = getStoredTokens();
-  if (!refreshToken) return null;
-
-  if (!refreshInFlight) {
-    refreshInFlight = (async () => {
-      try {
-        const res = await fetch(`${API_BASE}/auth/refresh`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ refreshToken }),
-        });
-        if (!res.ok) return null;
-        const data = (await res.json()) as { accessToken?: string; refreshToken?: string };
-        if (data.accessToken && data.refreshToken) {
-          setStoredTokens(data.accessToken, data.refreshToken);
-          return data.accessToken;
-        }
-        return null;
-      } catch {
-        return null;
-      } finally {
-        refreshInFlight = null;
-      }
-    })();
+function getAuthSession(): AuthSession {
+  const tokens = getStoredTokens();
+  if (!activeSession || activeSession.tokens.accessToken !== tokens.accessToken ||
+      activeSession.tokens.refreshToken !== tokens.refreshToken) {
+    activeSession = { tokens };
   }
-  return refreshInFlight;
+  return activeSession;
+}
+
+function refreshAccessToken(session: AuthSession): Promise<void> {
+  const { refreshToken } = session.tokens;
+  if (!refreshToken) return Promise.resolve();
+
+  session.refreshInFlight ??= (async () => {
+    try {
+      const res = await fetch(`${API_BASE}/auth/refresh`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ refreshToken }),
+      });
+      if (!res.ok) return;
+      const { accessToken, refreshToken: nextRefresh } = (await res.json()) as Partial<StoredTokens>;
+      if (accessToken && nextRefresh && getAuthSession() === session) {
+        writeStoredTokens(accessToken, nextRefresh);
+        session.tokens = { accessToken, refreshToken: nextRefresh };
+      }
+    } catch {
+      return;
+    }
+  })().finally(() => { session.refreshInFlight = undefined; });
+  return session.refreshInFlight;
+}
+
+function requireActiveRequest(session: AuthSession, signal?: AbortSignal | null): void {
+  if (signal?.aborted || getAuthSession() !== session) {
+    throw new DOMException("Request cancelled.", "AbortError");
+  }
+}
+
+function waitForRefresh(refresh: Promise<void>, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const cancel = () => reject(new DOMException("Request cancelled.", "AbortError"));
+    if (signal.aborted) {
+      cancel();
+      return;
+    }
+    signal.addEventListener("abort", cancel, { once: true });
+    void refresh.then(() => {
+      signal.removeEventListener("abort", cancel);
+      resolve();
+    });
+  });
 }
 
 export async function apiFetch<T>(
   path: string,
-  options: RequestInit & { skipAuth?: boolean } = {},
+  options: RequestInit & { skipAuth?: boolean; backgroundPoll?: boolean } = {},
 ): Promise<T> {
-  const { skipAuth, headers: rawHeaders, ...rest } = options;
+  const { skipAuth, backgroundPoll, headers: rawHeaders, ...rest } = options;
   const headers = new Headers(rawHeaders ?? {});
   const isFormData = typeof FormData !== "undefined" && rest.body instanceof FormData;
   if (!isFormData && !headers.has("Content-Type") && rest.body !== undefined) {
     headers.set("Content-Type", "application/json");
   }
 
-  const { accessToken } = getStoredTokens();
+  const session = getAuthSession();
+  const tokens = session.tokens;
+  const { accessToken } = tokens;
   if (!skipAuth && accessToken) {
     headers.set("Authorization", `Bearer ${accessToken}`);
   }
@@ -100,17 +136,24 @@ export async function apiFetch<T>(
   // Never treat /auth/* 401s as session expiry
   const isAuthPath = path.startsWith("/auth/");
   if (res.status === 401 && !skipAuth && !isAuthPath) {
-    const newAccess = await refreshAccessToken();
+    requireActiveRequest(session, rest.signal);
+    if (session.tokens === tokens) {
+      const refresh = refreshAccessToken(session);
+      await (rest.signal ? waitForRefresh(refresh, rest.signal) : refresh);
+      requireActiveRequest(session, rest.signal);
+    }
+    const newAccess = session.tokens !== tokens && session.tokens.accessToken;
     if (newAccess) {
       headers.set("Authorization", `Bearer ${newAccess}`);
       res = await fetch(`${API_BASE}${path}`, { ...rest, headers });
-    } else {
+    } else if (!backgroundPoll) {
       onUnauthorizedCallback?.();
       throw new ApiError(401, "Session expired. Please sign in again.");
     }
   }
 
   const text = await res.text();
+  if (backgroundPoll) requireActiveRequest(session, rest.signal);
   let json: Record<string, unknown> = {};
   if (text) {
     try {
@@ -302,11 +345,11 @@ export const api = {
     );
   },
 
-  async getQuote(serverId: string) {
+  async getQuote(serverId: string, signal?: AbortSignal) {
     const res = await apiFetch<{
       quote: Record<string, unknown>;
       lineItems?: Array<Record<string, unknown>>;
-    }>(`/quotes/${serverId}`);
+    }>(`/quotes/${serverId}`, { signal, backgroundPoll: Boolean(signal) });
     const mergedQuote =
       Array.isArray(res.lineItems) && !Array.isArray(res.quote.lineItems)
         ? { ...res.quote, lineItems: res.lineItems }
@@ -377,6 +420,7 @@ export const api = {
     blob: Blob,
     mime: string,
     meta: { quoteServerId?: string | null; clientKey?: string },
+    signal?: AbortSignal,
   ) {
     const ext = mime.includes("webm")
       ? "webm"
@@ -392,19 +436,21 @@ export const api = {
     return apiFetch<{ jobId: string; quoteId: string }>("/voice/upload", {
       method: "POST",
       body: form,
+      signal,
+      backgroundPoll: Boolean(signal),
     });
   },
 
-  async getVoiceStatus(jobId: string) {
+  async getVoiceStatus(jobId: string, signal?: AbortSignal) {
     return apiFetch<{
       status: "processing" | "complete" | "failed";
       draftId?: string;
       error?: string;
       failureStage?: "asr" | "mapping" | "timeout";
-    }>(`/voice/status/${jobId}`);
+    }>(`/voice/status/${jobId}`, { signal, backgroundPoll: true });
   },
 
-  async getVoiceDraft(quoteId: string) {
+  async getVoiceDraft(quoteId: string, signal?: AbortSignal) {
     return apiFetch<{
       quoteId: string;
       totalCents: number;
@@ -412,7 +458,7 @@ export const api = {
       exclusions: string | null;
       rooms: Array<{ id: string; name: string; privateNote: string | null }>;
       lineItems: Array<Record<string, unknown>>;
-    }>(`/voice/draft/${quoteId}`);
+    }>(`/voice/draft/${quoteId}`, { signal, backgroundPoll: true });
   },
 
   async listCatalog() {
