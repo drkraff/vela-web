@@ -14,6 +14,7 @@ import {
   attachOneVoicePrice,
   attachVoiceLinePrices,
   ensureLaborLineFromSpokenHours,
+  isExactLaborName,
   parseSpokenHours,
   voiceLineNeedsRateCard,
   type RateCardCentsLookup,
@@ -224,7 +225,10 @@ export function buildVoiceLineItems(
 
     const catalogUnit = catalogItem ? parseCatalogUnit(catalogItem.unit) : null;
     const spokenUnit = canonicalVoiceUnit(item.unit);
-    const unit = resolveVoiceUnit(spokenUnit, catalogUnit, linearFeet);
+    const spokenUnitPriceCents = parseSpokenUnitPriceCents(item.spokenUnitPriceCents);
+    const flatLabor = catalogUnit === "hour" && spokenUnit === "job" &&
+      spokenUnitPriceCents !== null && item.quantity === 1 && isExactLaborName(name);
+    const unit = flatLabor ? "job" : resolveVoiceUnit(spokenUnit, catalogUnit, linearFeet);
 
     const read = readVoiceQuantity(item.quantity, unit);
     lines.push({
@@ -236,7 +240,7 @@ export function buildVoiceLineItems(
         supplied: read.supplied,
       }),
       unit,
-      spokenUnitPriceCents: parseSpokenUnitPriceCents(item.spokenUnitPriceCents),
+      spokenUnitPriceCents,
       spokenMaterialCostCents: parseSpokenUnitPriceCents(item.spokenMaterialCostCents),
       catalogUnitPriceCents: catalogItem?.unit_price_cents ?? null,
       confidence: parseVoiceConfidence(item.confidence),
