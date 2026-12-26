@@ -14,6 +14,7 @@ import { query, withTransaction } from "../db/connection.js";
 import pool from "../db/connection.js";
 import { runMigrations } from "../db/migrate.js";
 import { createQuotesRouter } from "../routes/quotes-router.js";
+import { applyOnboardingProfile } from "../onboarding/profile.js";
 import { approvalHttpResult } from "../quotes/approval-page.js";
 import type { CustomerQuotePayload } from "../quotes/customer-payload.js";
 import { errorHandler, requestIdMiddleware } from "../log/http.js";
@@ -134,6 +135,53 @@ describe("quote lifecycle guard", { concurrency: false }, () => {
     await pool.end();
   });
 
+  it("reloads fractional tax and preserves rounded draft, approval and sent amounts", async () => {
+    const contractorId = await insertContractor();
+    const server = await listen(quotesApp());
+    const headers = { authorization: bearer(contractorId), "content-type": "application/json" };
+    try {
+      for (const [rate, quantity, unitPriceCents, subtotal, tax, total] of [
+        [8.25, 1, 100000, 100000, "$82.50", "$1,082.50"],
+        [8.2, 1, 10250, 10250, "$8.41", "$110.91"],
+        [0, 0.69, 1150, 794, "$0.00", "$7.94"],
+      ] as const) {
+        const saved = await withTransaction(tx => applyOnboardingProfile(tx, {
+          contractorId, trade: "electrical", hourlyRateCents: 1150, markupPercent: null,
+          currencyCode: "USD", countryCode: "US", vatPercent: rate,
+        }));
+        assert.equal(saved.status, 200);
+        const created = await fetch(`${server.url}/quotes`, {
+          method: "POST", headers, body: JSON.stringify({ clientKey: randomUUID(), status: "draft_local" }),
+        });
+        const { quote } = await created.json() as QuoteBody;
+        const url = `${server.url}/quotes/${quote.id}`;
+        const put = (body: object) => fetch(url, { method: "PUT", headers, body: JSON.stringify(body) });
+        const line = { name: "Labor", quantity, unitPriceCents, unit: "hour", roomName: null };
+        assert.equal((await put({ lineItems: [line] })).status, 200);
+        const read = async () => (await (await fetch(url, { headers })).json()).quote;
+        assert.equal((await read()).totalCents, subtotal);
+        const reviewed: CustomerQuotePayload = {
+          rounding: "half-up", customerName: null, customerPhone: null, jobTitle: null,
+          clientSentence: null, exclusions: null, countryCode: "US", currencyCode: "USD",
+          vatPercent: rate, totalCents: subtotal, lineItems: [line],
+        };
+        const response = await fetch(`${url}/send`, {
+          method: "POST", headers, body: JSON.stringify({ linkOnly: true, reviewed }),
+        });
+        assert.equal(response.status, 201);
+        const { approvalUrl } = await response.json();
+        const token = new URL(approvalUrl).pathname.split("/").pop()!;
+        assert.equal((await put({ status: "sent", reviewed })).status, 200);
+        await query("UPDATE contractors SET vat_percent = 10 WHERE id = $1", [contractorId]);
+        assert.deepEqual((await read()).customerQuote, reviewed);
+        const view = await approvalHttpResult({ token, now: new Date(), queryFn: query });
+        assert.ok(view.html.includes(tax) && view.html.includes(total));
+      }
+    } finally {
+      await server.close();
+    }
+  });
+
   it("retires the first customer's link and freezes the second customer's reviewed terms", async () => {
     const contractorId = await insertContractor();
     await query("UPDATE contractors SET country_code = 'US', currency_code = 'USD', vat_percent = 8 WHERE id = $1", [contractorId]);
@@ -152,6 +200,7 @@ describe("quote lifecycle guard", { concurrency: false }, () => {
       });
       const line = { name: "Installation", quantity: 1, unit: "job", unitPriceCents: 100000, roomName: null };
       const first: CustomerQuotePayload = {
+        rounding: "half-up",
         customerName: "Alex Smith", customerPhone: null, jobTitle: "Service", exclusions: "Paint",
         clientSentence: "First floor only.", countryCode: "US", currencyCode: "USD", vatPercent: 8,
         lineItems: [line], totalCents: 100000,

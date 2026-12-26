@@ -99,6 +99,7 @@ export interface QuoteLineItem {
 }
 
 export interface CustomerQuotePayload {
+  rounding?: "half-up";
   customerPhone: string | null;
   customerName: string | null;
   jobTitle: string | null;

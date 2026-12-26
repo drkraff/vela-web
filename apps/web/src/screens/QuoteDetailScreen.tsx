@@ -15,7 +15,7 @@ import {
   frozenQuoteError,
   frozenTotalLabel,
   isFrozenStatus,
-  lineTotalCents,
+  customerLineCents,
 } from "../domain/quote-logic";
 import type { CustomerQuotePayload } from "../types/models";
 import { shareOrDownloadPdf } from "../domain/share";
@@ -131,7 +131,7 @@ export function QuoteDetailScreen() {
                 <div className="flex justify-between px-1 text-xs font-semibold uppercase tracking-wider text-vela-muted">
                   <span>{room}</span>
                   <span className="tabular-nums">
-                    {amount(lines.reduce((sum, line) => sum + lineTotalCents(line), 0))}
+                    {amount(lines.reduce((sum, line) => sum + customerLineCents(line, snapshot), 0))}
                   </span>
                 </div>
               )}
@@ -148,7 +148,7 @@ export function QuoteDetailScreen() {
                     </div>
                   </div>
                   <span className="text-[15px] font-bold text-white tabular-nums">
-                    {line.unitPriceCents ? amount(lineTotalCents(line)) : "TBD"}
+                    {line.unitPriceCents ? amount(customerLineCents(line, snapshot)) : "TBD"}
                   </span>
                 </div>
               ))}

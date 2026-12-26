@@ -43,6 +43,10 @@ function specLineAmountCents(item: {
   if (typeof cents !== "number" || !Number.isFinite(cents) || cents <= 0) {
     return 0;
   }
+  if (Number.isInteger(cents) && Number(qty.toFixed(2)) === qty) {
+    const hundredths = BigInt(qty.toFixed(2).replace(".", ""));
+    return Number((hundredths * BigInt(cents) + 50n) / 100n);
+  }
   return Math.round(qty * cents);
 }
 
@@ -203,6 +207,17 @@ const halfCent: MoneyLine[] = [
 ];
 
 describe("line totals", () => {
+  it("matches exact decimal amounts on stored quantities and preserves extra precision before storage", () => {
+    assert.equal(lineAmountCents({ quantity: 0.000025211778943122226, unitPriceCents: 19832 }), 1);
+    fc.assert(fc.property(
+      fc.integer({ min: 1, max: 10000 }), fc.integer({ min: 1, max: 20000 }),
+      (hundredths, cents) => {
+        const line = { quantity: hundredths / 100, unitPriceCents: cents };
+        assert.equal(lineAmountCents(line), specLineAmountCents(line));
+      },
+    ), { examples: [[69, 1150], [58, 25]] });
+  });
+
   it("rounds a positive quantity times cents and treats blank or non-positive money as zero", () => {
     assert.equal(specLineAmountCents({ quantity: 0.5, unitPriceCents: 3 }), 2);
     assert.equal(lineAmountCents({ quantity: 0.5, unitPriceCents: 3 }), 2);

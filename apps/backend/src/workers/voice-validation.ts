@@ -1,4 +1,5 @@
 import { parseCatalogUnit, type CatalogUnit } from "../catalog/units.js";
+import { lineAmountCents } from "../quotes/option-groups.js";
 import { displayRateCardName } from "../rate-card/normalize.js";
 import { canonicalVoiceUnit } from "../rate-card/voice-match.js";
 import {
@@ -108,7 +109,7 @@ function fitVoiceLinesToIntegerColumns(lineItems: ValidatedLineItem[]): {
     if (price == null) {
       return line;
     }
-    const extension = Math.round(line.quantity * price);
+    const extension = lineAmountCents(line);
     const next = total + extension;
     if (
       !isStorableNonNegativeCents(price) ||

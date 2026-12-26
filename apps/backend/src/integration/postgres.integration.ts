@@ -490,6 +490,7 @@ describe("postgres integration", { concurrency: false }, () => {
       quoteId,
       contractorId,
       body: { linkOnly: true, reviewed: {
+        rounding: "half-up",
         customerPhone: SNAPSHOT_PAYLOAD.customerPhone, customerName: null, jobTitle: null,
         clientSentence: null, exclusions: null, totalCents: 99999,
         currencyCode: "ILS", countryCode: null, vatPercent: 18,

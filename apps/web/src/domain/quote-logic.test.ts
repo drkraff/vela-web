@@ -4,6 +4,7 @@ import {
   computeTaxTotals,
   formatMoneyCents,
   parseMoneyInputToCents,
+  parseTaxRate,
 } from "./money";
 import {
   buildDuplicateDraft,
@@ -96,6 +97,26 @@ function sampleQuote(overrides: Partial<Quote> = {}): Quote {
 }
 
 describe("money and markup math", () => {
+  it("preserves fractional rates and refuses invalid settings", () => {
+    for (const rate of ["0", "8.25", "8.875", "100"]) expect(parseTaxRate(rate)).toBe(Number(rate));
+    for (const rate of ["", " ", "-1", "101", "8.1234", "abc", "1e1"]) expect(parseTaxRate(rate)).toBeNull();
+    expect(computeTaxTotals(100000, parseTaxRate("8.25"))).toMatchObject({ taxCents: 8250, totalCents: 108250 });
+  });
+
+  it("rounds each line half up before taxing the selected subtotal once", () => {
+    const line = sampleLine({ quantity: 0.69, unitPriceCents: 1150 });
+    expect(quoteTotalCents([line, line, sampleLine({ optionRole: "alt" })])).toBe(1588);
+    expect(computeTaxTotals(10250, 8.2)).toMatchObject({ taxCents: 841, totalCents: 11091 });
+  });
+
+  it("blocks sharing when the taxed total exceeds the server limit", () => {
+    const quote = sampleQuote({ lineItems: [sampleLine({ unitPriceCents: 2147483647 })] });
+    const profile = { ...contractor, vatPercent: 8.25 };
+    expect(() => buildFollowUpMessage(quote, profile, null)).toThrow(/total/i);
+    const customerQuote = toCustomerQuotePayload(quote, profile);
+    expect(frozenQuoteError({ ...quote, customerQuote, status: "sent" })).toMatch(/total/i);
+  });
+
   it("formats USD and ILS integer cents cleanly", () => {
     expect(formatMoneyCents(89400, "USD")).toBe("$894.00");
     expect(formatMoneyCents(12550, "ILS")).toBe("₪125.50");

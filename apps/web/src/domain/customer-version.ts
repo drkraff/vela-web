@@ -3,7 +3,7 @@ import type { CustomerQuotePayload } from "../types/models";
 export function customerVersion(payload: CustomerQuotePayload) {
   return JSON.stringify([
     payload.customerName, payload.customerPhone, payload.jobTitle, payload.clientSentence,
-    payload.exclusions, payload.currencyCode, payload.countryCode, payload.vatPercent, payload.totalCents,
+    payload.exclusions, payload.currencyCode, payload.countryCode, payload.vatPercent, payload.totalCents, payload.rounding,
     payload.lineItems.map(line => [line.name, line.quantity, line.unit, line.unitPriceCents, line.roomName]),
   ]);
 }

@@ -543,6 +543,7 @@ describe("sendQuoteForApproval", () => {
       brand: { display_name: "Sam", trade: "plumbing", currency_code: "USD", country_code: "US", vat_percent: 8 },
     });
     const reviewed: CustomerQuotePayload = {
+      rounding: "half-up",
       customerPhone: null, customerName: "First", jobTitle: null,
       totalCents: 25000, currencyCode: "USD", countryCode: "US", vatPercent: 8,
       clientSentence: "Appliances not included.", exclusions: null,
@@ -555,6 +556,59 @@ describe("sendQuoteForApproval", () => {
     });
     return { db, reviewed, send, sms };
   }
+
+  it("refuses invalid tax settings and totals above the supported limit before writing", async () => {
+    const { db, send } = reviewedDraft();
+    db.brand.vat_percent = 101;
+    assert.equal((await send({})).status, 400);
+    db.brand.vat_percent = 8.25;
+    db.quote().total_cents = db.lines[0]!.unit_price_cents = 2147483647;
+    assert.equal((await send({})).status, 409);
+    assert.ok(db.calls.every(({ sql }) => sql.startsWith("SELECT")));
+  });
+
+  it("requires old draft subtotals to be saved again before creating a link", async () => {
+    const { db, send } = reviewedDraft();
+    Object.assign(db.lines[0]!, { quantity: 0.69, unit_price_cents: 1150 });
+    db.quote().total_cents = 793;
+    assert.equal((await send({})).status, 409);
+    assert.ok(db.calls.every(({ sql }) => sql.startsWith("SELECT")));
+    db.quote().total_cents = 794;
+    assert.equal((await send({})).status, 201);
+  });
+
+  it("stores the reviewed rounding marker and rotates only a legacy link with changed amounts", async () => {
+    for (const tie of [false, true]) {
+      const { db, reviewed, send } = reviewedDraft();
+      if (tie) {
+        db.quote().total_cents = db.lines[0]!.unit_price_cents = 10250;
+        reviewed.totalCents = reviewed.lineItems[0]!.unitPriceCents = 10250;
+        reviewed.vatPercent = db.brand.vat_percent = 8.2;
+      }
+      const first = await send({ reviewed });
+      assert.ok(first.status === 201 && first.json.approvalUrl);
+      const older = { ...reviewed };
+      delete older.rounding;
+      db.snapshot()!.payload = JSON.stringify(older);
+      const knownToken = first.json.approvalUrl.split("/").pop();
+      const refreshed = await send({ reviewed, knownToken });
+      assert.ok(refreshed.status === 200);
+      assert.equal(first.json.approvalUrl !== refreshed.json.approvalUrl, tie);
+      assert.deepEqual(JSON.parse(String(db.snapshot()!.payload)), refreshed.json.customerQuote);
+    }
+  });
+
+  it("accepts an older client's complete review only if every amount agrees", async () => {
+    const { db, reviewed, send } = reviewedDraft();
+    delete reviewed.rounding;
+    assert.equal((await send({ reviewed })).status, 201);
+    db.quote().total_cents = db.lines[0]!.unit_price_cents = 10250;
+    reviewed.totalCents = reviewed.lineItems[0]!.unitPriceCents = 10250;
+    reviewed.vatPercent = db.brand.vat_percent = 8.2;
+    const start = db.calls.length;
+    assert.equal((await send({ reviewed })).status, 409);
+    assert.ok(db.calls.slice(start).every(({ sql }) => sql.startsWith("SELECT")));
+  });
 
   it("rejects stale or partial reviews and conflicting recipients before writing", async () => {
     const { db, reviewed, send, sms } = reviewedDraft();

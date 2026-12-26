@@ -3,6 +3,7 @@ import {
   isStorableNonNegativeCents,
   isStorableQuantity,
 } from "../quotes/integer-money.js";
+import { lineAmountCents } from "../quotes/option-groups.js";
 import { lookupRateCardEntry, type RateCardQueryFn } from "../rate-card/upsert.js";
 import { canonicalVoiceUnit, rateCardNameLookupKeys } from "../rate-card/voice-match.js";
 import type { BuiltVoiceLine, PriceSource, ValidatedLineItem } from "./voice-validation.js";
@@ -295,9 +296,5 @@ export function snapshotUnitPriceCents(unitPriceCents: number | null): number {
 export function totalCentsFromPricedLines(
   lines: Array<{ quantity: number; unitPriceCents: number | null }>,
 ): number {
-  return lines.reduce(
-    (sum, item) =>
-      sum + Math.round(item.quantity * snapshotUnitPriceCents(item.unitPriceCents)),
-    0,
-  );
+  return lines.reduce((sum, item) => sum + lineAmountCents(item), 0);
 }

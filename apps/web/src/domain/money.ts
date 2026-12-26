@@ -111,9 +111,17 @@ export function taxLabelForCountry(country: CountryCode | null): string {
   return country === "IL" ? "VAT" : "Sales tax";
 }
 
+export function parseTaxRate(text: string): number | null {
+  const raw = text.trim();
+  if (!/^(?:\d{1,3}(?:\.\d{1,3})?|\.\d{1,3})$/.test(raw)) return null;
+  const rate = Number(raw);
+  return rate <= 100 ? rate : null;
+}
+
 export function computeTaxTotals(subtotalCents: number, taxPercent: number | null) {
   const pct = taxPercent != null && taxPercent > 0 ? taxPercent : 0;
-  const taxCents = Math.round((subtotalCents * pct) / 100);
+  const milli = Math.round(pct * 1000);
+  const taxCents = Math.floor((subtotalCents * milli + 50000) / 100000);
   return {
     subtotalCents,
     taxPercent: pct,

@@ -15,6 +15,7 @@ import {
   X,
 } from "lucide-react";
 import { LineItemEditSheet } from "../components/LineItemEditSheet";
+import { QuoteTotals } from "../components/QuoteTotals";
 import { SavedAudioPlayer } from "../components/SavedAudioPlayer";
 import { formatMoneyCents, formatQuantity, unitShortLabel } from "../domain/money";
 import {
@@ -308,7 +309,7 @@ export function DraftQuoteScreen() {
   const roomCount = currentQuote.rooms.length;
 
   return (
-    <div className="vela-shell flex min-h-dvh flex-col bg-vela-bg pb-[210px] safe-top">
+    <div className="vela-shell flex min-h-dvh flex-col bg-vela-bg pb-[255px] safe-top">
       {demoMode && (
         <div className="px-4 pt-1 pb-1">
           <div className="flex items-center justify-center rounded-full border border-vela-border bg-vela-surface px-3 py-1 text-[11px] text-vela-muted">
@@ -771,28 +772,24 @@ export function DraftQuoteScreen() {
       {/* Sticky Bottom Total + Primary Action Sheet (Mockup Screens 4 & 5) */}
       <div className="fixed bottom-0 left-0 right-0 z-30">
         <div className="vela-container rounded-t-sheet border-t border-vela-border bg-vela-surface/95 px-5 pt-4 pb-5 backdrop-blur-md shadow-[0_-12px_32px_rgba(0,0,0,0.65)] safe-bottom">
-          <div className="mb-3.5 flex items-end justify-between gap-3">
-            <div>
-              <div className="text-[11px] font-semibold uppercase tracking-wider text-vela-muted">
-                {unpricedCount > 0 ? "Subtotal so far" : "Total"}
-              </div>
-              <div className="text-[28px] font-extrabold leading-tight tracking-tight text-white tabular-nums">
-                {formatMoneyCents(totalCents, currency)}
-              </div>
-            </div>
-
-            <div className="text-right text-xs">
-              {unpricedCount > 0 ? (
-                <div className="text-vela-muted">
-                  {unpricedCount} {unpricedCount === 1 ? "price" : "prices"} missing
+          <div className="mb-3.5">
+            {unpricedCount > 0 || !customerLineCount ? (
+              <div className="flex items-center justify-between gap-2 text-sm text-vela-muted">
+                <div>Subtotal so far
+                  <div className="text-2xl font-bold text-white tabular-nums">{formatMoneyCents(totalCents, currency)}</div>
                 </div>
-              ) : (
+                {unpricedCount > 0 && <span>{unpricedCount} {unpricedCount === 1 ? "price" : "prices"} missing</span>}
+              </div>
+            ) : (
+              <QuoteTotals subtotal={totalCents} contractor={contractor} />
+            )}
+            <div className="flex items-center justify-between text-xs">
+              {customerLineCount > 0 && unpricedCount === 0 && (
                 <div className="text-vela-muted">
                   {roomCount > 0 ? `${roomCount} room${roomCount > 1 ? "s" : ""} · ` : ""}
                   {customerLineCount} line{customerLineCount === 1 ? "" : "s"}
                 </div>
               )}
-
               {toCheckCount > 0 && unpricedCount === 0 && (
                 <button
                   type="button"

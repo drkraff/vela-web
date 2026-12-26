@@ -24,7 +24,7 @@ import {
 import type { SmsSender } from "./sms-sender.js";
 import { parseCountryCode, parseVatPercent } from "../money/currency.js";
 import { isFrozenQuoteStatus } from "./statuses.js";
-import { quoteSendError } from "./send-readiness.js";
+import { quoteSendError, validSnapshotTotals } from "./send-readiness.js";
 
 export const SEND_PHONE_INVALID_ERROR =
   "customer phone must be 20 characters or fewer and include 7 to 15 digits";
@@ -193,6 +193,13 @@ function asDate(value: Date | string | null): Date | null {
   return value instanceof Date ? value : new Date(value);
 }
 
+function matchesReview(reviewed: unknown, payload: CustomerQuotePayload): boolean {
+  if (isDeepStrictEqual(reviewed, payload)) return true;
+  const legacy = { ...payload };
+  delete legacy.rounding;
+  return isDeepStrictEqual(reviewed, legacy) && !customerQuoteMoneyChanged(legacy, payload);
+}
+
 export async function sendQuoteForApproval(
   queryFn: SnapshotQueryFn,
   args: {
@@ -240,20 +247,27 @@ export async function sendQuoteForApproval(
   if (!phone.ok) return { status: 400, json: { error: phone.error } };
   const linkOnly = linkOnlyRequested(body);
   const reviewed = Object.hasOwn(body, "reviewed");
+  const rate = parseVatPercent(brandRow.vat_percent);
+  if (brandRow.vat_percent != null && rate == null) {
+    return { status: 400, json: { error: "Review the tax rate in Settings before sharing." } };
+  }
   const payload = buildQuoteSnapshotPayload({
     quote: { ...quote, customer_phone: phone.phone ?? quote.customer_phone },
     lineItems: lineResult.rows as QuoteLineItemRow[],
     currencyCode: brandRow.currency_code === "USD" ? "USD" : brandRow.currency_code === "ILS" ? "ILS" : undefined,
-    vatPercent: parseVatPercent(brandRow.vat_percent) ?? undefined,
+    vatPercent: rate,
     countryCode: parseCountryCode(brandRow.country_code),
   });
   if ((linkOnly && (phone.phone !== quote.customer_phone ||
       (body.customerPhone === null && quote.customer_phone !== null))) ||
-      (reviewed && !isDeepStrictEqual(body.reviewed, payload))) {
+      (reviewed && !matchesReview(body.reviewed, payload))) {
     return { status: 409, json: { error: REVIEW_CHANGED_ERROR } };
   }
   const error = quoteSendError(payload.lineItems);
   if (error) return { status: 400, json: { error } };
+  if (!isFrozenQuoteStatus(quote.status) && !validSnapshotTotals(payload)) {
+    return { status: 409, json: { error: "Review the totals and save the draft again before sharing." } };
+  }
   const sentAtOnQuote = asDate(quote.sent_at);
 
   const existingSnapshot = await queryFn(SELECT_SNAPSHOT_FOR_QUOTE_SQL, [args.quoteId]);
@@ -274,7 +288,7 @@ export async function sendQuoteForApproval(
     if (!reviewed) {
       return { status: 400, json: { error: "Reload Vela and review the revised quote before sharing." } };
     }
-    if (changed) {
+    if (changed || issued?.rounding !== payload.rounding) {
       const updated = await queryFn(UPDATE_DRAFT_SNAPSHOT_SQL, [
         existing.id, args.quoteId, JSON.stringify(payload), brand.displayName, brand.trade,
       ]);

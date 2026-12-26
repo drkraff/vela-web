@@ -1,4 +1,5 @@
 import { parseCatalogUnit } from "../catalog/units.js";
+import { parseVatPercent } from "../money/currency.js";
 import type { QuoteResponse } from "../types/quotes.js";
 import {
   LINE_ITEM_COLUMNS,
@@ -55,7 +56,7 @@ import { parseSnapshotPayload } from "./approval-page.js";
 import { normalizeSnapshotBrand, SELECT_SNAPSHOT_FOR_QUOTE_SQL } from "./quote-snapshot.js";
 import { customerQuoteMoneyChanged, toCustomerQuotePayload } from "./customer-payload.js";
 import { SELECT_CONTRACTOR_BRAND_SQL } from "./send-quote.js";
-import { quoteSendError } from "./send-readiness.js";
+import { quoteSendError, validSnapshotTotals } from "./send-readiness.js";
 import {
   coerceStoredQuantity,
   isStorableHours,
@@ -954,6 +955,7 @@ export async function applyQuotePut(
       const snapshot = await queryFn(SELECT_SNAPSHOT_FOR_QUOTE_SQL, [args.quoteId]);
       const reviewed = asBodyObject(args.body).reviewed;
       const conflict = { status: 409, json: { error: "Quote changed. Review it again before marking sent." } } as const;
+      if (!resolvedLines && current.total_cents !== totalCentsFromLineItems(effectiveLines)) return conflict;
       if (reviewed !== undefined && !snapshot.rows.length) return conflict;
       if (snapshot.rows.length > 0) {
         const saved = snapshot.rows[0] as {
@@ -975,7 +977,7 @@ export async function applyQuotePut(
           display_name: string | null; trade: string | null; country_code: string | null;
           currency_code: string | null; vat_percent: number | null;
         };
-        if (!business) return conflict;
+        if (!business || (business.vat_percent != null && parseVatPercent(business.vat_percent) == null)) return conflict;
         const brand = normalizeSnapshotBrand(business.display_name, business.trade);
         if (brand.displayName !== (saved.contractor_display_name ?? null) ||
             brand.trade !== (saved.contractor_trade ?? null)) return conflict;
@@ -992,8 +994,7 @@ export async function applyQuotePut(
           rooms: parsed.rooms ?? roomsFromDb(current.rooms),
           lineItems: effectiveLines,
         });
-        if (customerQuoteMoneyChanged(issued, effective) ||
-            (!resolvedLines && current.total_cents !== effective.totalCents)) return conflict;
+        if (!validSnapshotTotals(effective) || customerQuoteMoneyChanged(issued, effective)) return conflict;
       }
     }
     if (resolvedLines !== undefined || parsed.totalCents !== undefined) {

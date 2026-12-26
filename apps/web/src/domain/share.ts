@@ -21,7 +21,7 @@ import {
   registerHebrewFonts,
   reorderBidiLine,
 } from "./pdf-hebrew";
-import { isFrozenStatus, quoteShareError, toCustomerQuotePayload } from "./quote-logic";
+import { customerLineCents, customerTotalError, isFrozenStatus, quoteShareError, toCustomerQuotePayload } from "./quote-logic";
 
 type Rgb = [number, number, number];
 
@@ -145,11 +145,12 @@ export function buildWhatsAppHref(
 }
 
 function shareablePayload(quote: Quote, contractor: ContractorProfile | null) {
+  const payload = toCustomerQuotePayload(quote, contractor);
   if (!isFrozenStatus(quote.status)) {
-    const error = quoteShareError(quote.lineItems);
+    const error = quoteShareError(quote.lineItems) ?? customerTotalError(payload);
     if (error) throw new Error(error);
   }
-  return toCustomerQuotePayload(quote, contractor);
+  return payload;
 }
 
 export function buildQuoteShareMessage(
@@ -714,7 +715,7 @@ export async function buildCustomerQuotePdfDoc(
   for (const section of orderedSections) {
     const sectionSubtotal = section.items.reduce(
       (sum, item) =>
-        sum + (item.unitPriceCents != null ? Math.round(item.quantity * item.unitPriceCents) : 0),
+        sum + customerLineCents(item, payload),
       0,
     );
 
@@ -783,7 +784,7 @@ export async function buildCustomerQuotePdfDoc(
       // End-aligned amount
       const amountText =
         item.unitPriceCents != null
-          ? formatMoneyCents(Math.round(item.quantity * item.unitPriceCents), payload.currencyCode)
+          ? formatMoneyCents(customerLineCents(item, payload), payload.currencyCode)
           : "TBD";
       doc.setFont(fontFamily, "bold");
       doc.setFontSize(11.5);

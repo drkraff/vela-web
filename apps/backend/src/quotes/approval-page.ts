@@ -21,7 +21,8 @@ import {
   type CustomerQuotePayload,
 } from "./customer-payload.js";
 import { buildQuoteSnapshotPayload, normalizeSnapshotBrand, type SnapshotQueryFn } from "./quote-snapshot.js";
-import { quoteSendError } from "./send-readiness.js";
+import { quoteSendError, validSnapshotTotals } from "./send-readiness.js";
+import { lineAmountCents } from "./option-groups.js";
 import { isFrozenQuoteStatus } from "./statuses.js";
 import {
   formatMoneyCents,
@@ -249,6 +250,7 @@ export function parseSnapshotPayload(value: unknown): CustomerQuotePayload | nul
     return null;
   }
   const obj = raw as Record<string, unknown>;
+  if (obj.rounding !== undefined && obj.rounding !== "half-up") return null;
   if (!Array.isArray(obj.lineItems)) {
     return null;
   }
@@ -288,6 +290,7 @@ export function parseSnapshotPayload(value: unknown): CustomerQuotePayload | nul
     ? obj.currencyCode
     : "USD";
   return {
+    ...(obj.rounding === "half-up" ? { rounding: obj.rounding } : {}),
     customerPhone: typeof obj.customerPhone === "string" ? obj.customerPhone : null,
     customerName: typeof obj.customerName === "string" && obj.customerName.trim() !== ""
       ? obj.customerName.trim()
@@ -337,7 +340,8 @@ export function approvalPageModel(args: {
       quantityLabel: quantityLabel(item.quantity, item.unit),
       unitPriceLabel: formatApprovalLineMoney(item.unitPriceCents, currency),
       amountLabel: formatApprovalLineMoney(
-        isTbd ? null : Math.round(item.unitPriceCents! * item.quantity),
+        isTbd ? null : args.payload.rounding === "half-up"
+          ? lineAmountCents(item) : Math.round(item.unitPriceCents! * item.quantity),
         currency,
       ),
       isTbd,
@@ -725,6 +729,7 @@ export async function draftSnapshotIsStale(
   const quoteResult = await queryFn(SELECT_APPROVAL_QUOTE_SQL, [row.quote_id]);
   if (quoteResult.rows.length === 0) return true;
   const live = quoteResult.rows[0] as LiveQuoteRow;
+  if (live.vat_percent != null && parseVatPercent(live.vat_percent) == null) return true;
   const issuedBrand = normalizeSnapshotBrand(row.contractor_display_name, row.contractor_trade);
   const liveBrand = normalizeSnapshotBrand(live.display_name, live.trade);
   if (live.display_name !== undefined && liveBrand.displayName !== issuedBrand.displayName) return true;
@@ -746,7 +751,7 @@ export async function draftSnapshotIsStale(
     vatPercent: live.vat_percent === undefined ? issued.vatPercent : parseVatPercent(live.vat_percent),
     countryCode: live.country_code === undefined ? issued.countryCode : parseCountryCode(live.country_code),
   });
-  return customerQuoteMoneyChanged(issued, current);
+  return !validSnapshotTotals(current) || customerQuoteMoneyChanged(issued, current);
 }
 
 async function resolveApprovalView(

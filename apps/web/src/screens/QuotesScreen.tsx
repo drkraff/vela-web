@@ -15,7 +15,7 @@ import {
 import { BottomNav } from "../components/BottomNav";
 import { InstallBanner } from "../components/InstallBanner";
 import { SwipeableArchivedQuote } from "../components/SwipeableArchivedQuote";
-import { formatMoneyCents } from "../domain/money";
+import { computeTaxTotals, formatMoneyCents } from "../domain/money";
 import {
   daysSinceSent,
   displayQuoteSubtitle,
@@ -25,6 +25,8 @@ import {
   frozenTotalLabel,
   isFrozenStatus,
   needsFollowUp,
+  quoteShareError,
+  quoteTotalCents,
 } from "../domain/quote-logic";
 import { buildFollowUpMessage, buildSmsHref, buildWhatsAppHref } from "../domain/share";
 import { useVelaStore } from "../store/use-vela-store";
@@ -116,6 +118,13 @@ export function QuotesScreen() {
     if (tab === "followup") return followUpQuotes;
     return quotes.filter((q) => !q.isArchived);
   }, [quotes, followUpQuotes, tab]);
+
+  function amountLabel(q: Quote) {
+    if (isFrozenStatus(q.status)) return frozenTotalLabel(q);
+    const subtotal = quoteTotalCents(q.lineItems);
+    if (quoteShareError(q.lineItems)) return `Subtotal ${formatMoneyCents(subtotal, currency)}`;
+    return formatMoneyCents(computeTaxTotals(subtotal, contractor?.vatPercent ?? 0).totalCents, currency);
+  }
 
   function openQuote(q: Quote) {
     if (q.status === "ai_processing") {
@@ -290,7 +299,7 @@ export function QuotesScreen() {
                       className="flex flex-col items-end gap-1 text-right"
                     >
                       <span className="text-[16px] font-bold text-white tabular-nums">
-                        {isFrozenStatus(q.status) ? frozenTotalLabel(q) : formatMoneyCents(q.totalCents, currency)}
+                        {amountLabel(q)}
                       </span>
                       <StatusBadge status={q.status} />
                     </button>
@@ -493,7 +502,7 @@ export function QuotesScreen() {
               <span className="font-semibold text-white">
                 {displayQuoteTitle(confirmDeleteQuote)}
               </span>{" "}
-              ({formatMoneyCents(confirmDeleteQuote.totalCents, currency)}) will be permanently
+              ({amountLabel(confirmDeleteQuote)}) will be permanently
               removed along with its line items. This can’t be undone.
             </p>
             <div className="mt-5 flex gap-2.5">

@@ -694,6 +694,18 @@ describe("draft approval links", () => {
       }),
     },
     { reason: "no items", status: "draft_local", issued: payload({ lineItems: [], totalCents: 0 }) },
+    {
+      reason: "a legacy draft with a corrected half-cent line", status: "draft_local",
+      issued: payload({ totalCents: 793, vatPercent: 0, lineItems: [
+        { name: "Labor", quantity: 0.69, unitPriceCents: 1150 },
+      ] }),
+    },
+    {
+      reason: "a legacy draft whose tax differed in the PDF", status: "draft_local",
+      issued: payload({ totalCents: 10250, vatPercent: 8.2, lineItems: [
+        { name: "Labor", quantity: 1, unitPriceCents: 10250 },
+      ] }),
+    },
     { reason: "a price removed after issue", status: "draft_queued", issued: completeDraftPayload(), liveTotalCents: 0 },
   ]) {
     it(`hides the draft and blocks both decisions for ${example.reason}`, async () => {

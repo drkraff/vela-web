@@ -17,6 +17,7 @@ import {
   currencySymbol,
   formatMoneyCents,
   parseMoneyInputToCents,
+  parseTaxRate,
   taxLabelForCountry,
 } from "../domain/money";
 import {
@@ -53,6 +54,7 @@ export function SettingsScreen() {
     contractor?.markupPercent != null ? String(contractor.markupPercent) : "",
   );
   const [taxText, setTaxText] = useState(String(contractor?.vatPercent ?? 0));
+  const tax = parseTaxRate(taxText);
   const [saving, setSaving] = useState(false);
 
   const [statsRange, setStatsRange] = useState<StatsRange>("30d");
@@ -91,12 +93,12 @@ export function SettingsScreen() {
   const stats = useMemo(() => computeLocalStats(quotes, statsRange), [quotes, statsRange]);
 
   async function handleSaveSettings() {
+    if (tax == null) return;
     setSaving(true);
     try {
       const hourlyCents = parseMoneyInputToCents(hourlyText) ?? 0;
       const markup =
         markupText.trim() === "" ? null : Math.max(0, Math.min(500, Math.round(Number(markupText))));
-      const tax = Math.max(0, Math.min(100, Math.round(Number(taxText) || 0)));
       await saveContractorProfile({
         trade,
         hourlyRateCents: hourlyCents,
@@ -218,6 +220,7 @@ export function SettingsScreen() {
                 key={c}
                 type="button"
                 onClick={() => {
+                  if (country === c) return;
                   setCountry(c);
                   setTaxText(c === "IL" ? "18" : "0");
                 }}
@@ -255,12 +258,15 @@ export function SettingsScreen() {
               />
             </div>
             <div>
-              <label className="mb-1 block text-[11px] text-vela-muted">
+              <label htmlFor="tax-rate" className="mb-1 block text-[11px] text-vela-muted">
                 {taxLabelForCountry(country)} (%)
               </label>
               <input
-                type="number"
-                inputMode="numeric"
+                id="tax-rate"
+                type="text"
+                inputMode="decimal"
+                aria-invalid={tax == null}
+                aria-describedby={tax == null ? "tax-error" : undefined}
                 value={taxText}
                 onChange={(e) => setTaxText(e.target.value)}
                 className="w-full rounded-xl border border-vela-border bg-vela-surface px-3 py-2.5 text-sm font-bold text-white tabular-nums focus:border-vela-accent focus:outline-none"
@@ -268,6 +274,11 @@ export function SettingsScreen() {
             </div>
           </div>
 
+          {tax == null && (
+            <p id="tax-error" role="alert" className="text-xs text-vela-warning">
+              Enter a rate from 0 to 100 with up to 3 decimal places. Enter 0 for no tax.
+            </p>
+          )}
           <div>
             <label className="mb-1 block text-[11px] text-vela-muted">Trade</label>
             <select
@@ -283,7 +294,7 @@ export function SettingsScreen() {
 
           <button
             type="button"
-            disabled={saving}
+            disabled={saving || tax == null}
             onClick={() => void handleSaveSettings()}
             className="flex min-h-[48px] w-full items-center justify-center rounded-2xl bg-vela-accent text-sm font-semibold text-black disabled:opacity-50"
           >

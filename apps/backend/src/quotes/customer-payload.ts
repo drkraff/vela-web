@@ -18,6 +18,8 @@ import {
   type CurrencyCode,
 } from "../money/currency.js";
 import { normalizeClientSentence } from "./client-sentence.js";
+import { lineAmountCents } from "./option-groups.js";
+import { vatCents } from "../money/vat.js";
 import {
   normalizeCustomerName,
   normalizeExclusions,
@@ -34,6 +36,7 @@ export type CustomerLineItemPayload = {
 };
 
 export type CustomerQuotePayload = {
+  rounding?: "half-up";
   customerPhone: string | null;
   customerName: string | null;
   jobTitle?: string | null;
@@ -49,6 +52,7 @@ export type CustomerQuotePayload = {
 };
 
 const CUSTOMER_QUOTE_KEYS = [
+  "rounding",
   "customerPhone",
   "customerName",
   "jobTitle",
@@ -102,6 +106,7 @@ export type CustomerQuoteSource = {
 export function toCustomerQuotePayload(source: CustomerQuoteSource): CustomerQuotePayload {
   const countryCode = parseCountryCode(source.countryCode);
   return {
+    rounding: "half-up",
     customerPhone: source.customerPhone,
     customerName: normalizeCustomerName(source.customerName),
     jobTitle: normalizeJobTitle(source.jobTitle),
@@ -144,7 +149,14 @@ export function customerQuoteMoneyChanged(
 }
 
 export function approvalSeenMoney(payload: ApprovalVersion): string {
+  // Keep unchanged legacy links valid, but require fresh review if any displayed cent changes.
+  const rate = payload.vatPercent ?? 0;
+  const changedRounding = payload.rounding === "half-up" && (
+    payload.lineItems.some(line => lineAmountCents(line) !== Math.round(line.quantity * (line.unitPriceCents ?? 0))) ||
+    vatCents(payload.totalCents, rate) !== Math.round(payload.totalCents * rate / 100)
+  );
   const version = JSON.stringify({
+    rounding: changedRounding ? payload.rounding : undefined,
     customerPhone: payload.customerPhone?.trim() || null,
     customerName: payload.customerName?.trim() || null,
     jobTitle: payload.jobTitle?.trim() || null,

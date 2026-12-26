@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Navigate, useNavigate, useParams } from "react-router-dom";
 import { Check, ChevronLeft, FileDown, Link2, MessageCircle, MessageSquare } from "lucide-react";
-import { computeTaxTotals, formatMoneyCents, taxLabelForCountry } from "../domain/money";
+import { QuoteTotals } from "../components/QuoteTotals";
 import { displayQuoteTitle, isFrozenStatus, quoteShareError, quoteTotalCents } from "../domain/quote-logic";
 import {
   buildQuoteShareMessage,
@@ -43,9 +43,7 @@ export function SendQuoteScreen() {
   if (quoteShareError(quote.lineItems)) return <Navigate to={`/draft/${quote.localId}`} replace />;
   const currentQuote = quote;
   const ready = prepared && preparedFor(quote, prepared.quote, contractor) ? prepared : null;
-  const currency = contractor?.currencyCode ?? "USD";
   const subtotalCents = quoteTotalCents(currentQuote.lineItems);
-  const totals = computeTaxTotals(subtotalCents, contractor?.vatPercent ?? 0);
   const customerLineCount = currentQuote.lineItems.filter((l) => l.optionRole !== "alt").length;
   const firstName = currentQuote.customerName?.trim().split(/\s+/)[0] || null;
 
@@ -184,16 +182,9 @@ export function SendQuoteScreen() {
                 </div>
               )}
             </div>
-            <div className="text-right">
-              <div className="text-[20px] font-extrabold text-white tabular-nums">
-                {formatMoneyCents(totals.totalCents, currency)}
-              </div>
-              {totals.taxPercent > 0 && (
-                <div className="text-[11px] text-vela-muted">
-                  incl. {totals.taxPercent}% {taxLabelForCountry(contractor?.countryCode ?? null)}
-                </div>
-              )}
-            </div>
+          </div>
+          <div className="mt-3 border-t border-vela-border pt-3">
+            <QuoteTotals subtotal={subtotalCents} contractor={contractor} />
           </div>
 
           <p className="mt-3.5 border-t border-vela-border pt-3 text-xs leading-relaxed text-vela-muted">

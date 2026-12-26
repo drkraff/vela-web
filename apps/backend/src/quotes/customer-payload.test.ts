@@ -35,6 +35,7 @@ describe("toCustomerQuotePayload", () => {
     });
 
     assert.deepEqual(payload, {
+      rounding: "half-up",
       customerPhone: "+15555550100",
       customerName: null,
       jobTitle: null,

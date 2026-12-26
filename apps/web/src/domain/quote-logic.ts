@@ -41,7 +41,18 @@ export function isLineUnpriced(line: Pick<QuoteLineItem, "unitPriceCents">): boo
 
 export function lineTotalCents(line: Pick<QuoteLineItem, "quantity" | "unitPriceCents">): number {
   if (isLineUnpriced(line)) return 0;
-  return Math.round(line.quantity * (line.unitPriceCents ?? 0));
+  const cents = line.unitPriceCents ?? 0;
+  const hundredths = Math.round(line.quantity * 100);
+  if (hundredths / 100 !== line.quantity || !Number.isInteger(cents)) return Math.round(line.quantity * cents);
+  return Math.floor((hundredths * cents + 50) / 100);
+}
+
+export function customerLineCents(
+  line: Pick<QuoteLineItem, "quantity" | "unitPriceCents">,
+  snapshot: CustomerQuotePayload | null,
+) {
+  return snapshot?.rounding === "half-up"
+    ? lineTotalCents(line) : Math.round(line.quantity * (line.unitPriceCents ?? 0));
 }
 
 export function quoteTotalCents(lines: QuoteLineItem[]): number {
@@ -137,6 +148,7 @@ export function frozenCustomerQuote(quote: Quote): CustomerQuotePayload | null {
   if (!isFrozenStatus(quote.status) || !payload) return null;
   const { currencyCode, countryCode, totalCents, vatPercent, lineItems } = payload;
   if (
+    (payload.rounding !== undefined && payload.rounding !== "half-up") ||
     (currencyCode !== "USD" && currencyCode !== "ILS") ||
     (countryCode !== "US" && countryCode !== "IL" && countryCode !== null) ||
     vatPercent == null || !Number.isFinite(vatPercent) || vatPercent < 0 || vatPercent > 100 ||
@@ -151,21 +163,40 @@ export function frozenCustomerQuote(quote: Quote): CustomerQuotePayload | null {
   return payload;
 }
 
+export function customerTotalError(payload: CustomerQuotePayload): string | null {
+  const rate = payload.vatPercent;
+  if (rate == null || !Number.isFinite(rate) || rate < 0 || rate > 100 ||
+      Math.abs(rate * 1000 - Math.round(rate * 1000)) > 1e-6) return "Review the tax rate before sharing.";
+  const { totalCents } = computeTaxTotals(payload.totalCents, rate);
+  if (!Number.isInteger(totalCents) || totalCents < 0 || totalCents > POSTGRES_INTEGER_MAX) {
+    return "The total is outside the supported range. Review the quote before sharing.";
+  }
+  return null;
+}
+
 export function frozenQuoteError(quote: Quote): string | null {
   if (!isFrozenStatus(quote.status)) return null;
   const snapshot = frozenCustomerQuote(quote);
   if (!snapshot) return "The original customer version is unavailable. Duplicate to review and share a new quote.";
-  const error = quoteShareError(snapshot.lineItems);
+  const error = quoteShareError(snapshot.lineItems) ?? customerTotalError(snapshot);
   if (error) return error;
-  if (snapshot.lineItems.reduce((sum, line) => sum + lineTotalCents(line), 0) !== snapshot.totalCents) {
+  if (snapshot.lineItems.reduce((sum, line) => sum + customerLineCents(line, snapshot), 0) !== snapshot.totalCents) {
     return "The saved total does not match the items. Duplicate to review and share a new quote.";
   }
+  if (!snapshot.rounding && legacyTaxCents(snapshot) !== computeTaxTotals(snapshot.totalCents, snapshot.vatPercent).taxCents) {
+    return "The original PDF and approval totals differ. Duplicate to review and share a new quote.";
+  }
   return null;
+}
+
+function legacyTaxCents(snapshot: CustomerQuotePayload) {
+  return Math.round(snapshot.totalCents * (snapshot.vatPercent ?? 0) / 100);
 }
 
 export function frozenTotalLabel(quote: Quote): string {
   const snapshot = frozenCustomerQuote(quote);
   if (!snapshot) return `Subtotal ${(quote.totalCents / 100).toFixed(2)}`;
+  if (!snapshot.rounding) return formatMoneyCents(snapshot.totalCents + legacyTaxCents(snapshot), snapshot.currencyCode);
   const totals = computeTaxTotals(snapshot.totalCents, snapshot.vatPercent);
   return formatMoneyCents(totals.totalCents, snapshot.currencyCode);
 }
@@ -239,9 +270,10 @@ export function toCustomerQuotePayload(
     if (error) throw new Error(error);
     const {
       customerPhone, customerName, jobTitle, totalCents, clientSentence, exclusions,
-      currencyCode, vatPercent, countryCode, lineItems,
+      currencyCode, vatPercent, countryCode, lineItems, rounding,
     } = quote.customerQuote!;
     return {
+      ...(rounding ? { rounding } : {}),
       customerPhone, customerName, jobTitle, totalCents, clientSentence, exclusions,
       currencyCode, vatPercent, countryCode,
       lineItems: lineItems.map(({ name, quantity, unitPriceCents, unit, roomName }) => ({
@@ -261,6 +293,7 @@ export function toCustomerQuotePayload(
     }));
 
   return {
+    rounding: "half-up",
     customerPhone: quote.customerPhone ?? null,
     customerName: quote.customerName?.trim() || null,
     jobTitle: quote.jobTitle?.trim() || null,

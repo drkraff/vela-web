@@ -102,6 +102,37 @@ function makeQuote(overrides: Partial<Quote> = {}, profile = usContractor): Quot
 }
 
 describe("customer sharing", () => {
+  it("keeps half-cent lines, rooms, taxes and messages on the same issued version", async () => {
+    for (const [quantity, unitPriceCents, vatPercent, subtotal, tax, total] of [
+      [0.69, 1150, 0, "$7.94", "", "$7.94"],
+      [1, 10250, 8.2, "$102.50", "$8.41", "$110.91"],
+      [1, 100000, 8.25, "$1,000.00", "$82.50", "$1,082.50"],
+    ] as const) {
+      const quote = makeQuote({ lineItems: [makeLine({ quantity, unitPriceCents })] }, { ...usContractor, vatPercent });
+      const pdf = await buildCustomerQuotePdfDoc(quote, ilContractor, null, DEFAULT_PDF_SETTINGS);
+      expect(pdf.renderedText.filter(text => text.includes(subtotal)).length).toBeGreaterThanOrEqual(2);
+      if (quantity === 0.69) expect(pdf.renderedText.join(" ")).not.toContain("$7.93");
+      if (tax) expect(pdf.renderedText).toContain(tax);
+      expect(pdf.renderedText).toContain(total);
+      expect(buildQuoteShareMessage(quote, ilContractor, null)).toContain(total);
+      expect(buildFollowUpMessage(quote, ilContractor, null)).toContain(total);
+    }
+  });
+
+  it("preserves an older issued line and blocks reshare when old PDF and approval tax disagree", async () => {
+    const old = makeQuote({ lineItems: [makeLine({ quantity: 0.69, unitPriceCents: 1150 })] });
+    delete old.customerQuote!.rounding;
+    old.customerQuote!.totalCents = 793;
+    expect(buildFollowUpMessage(old, ilContractor, null)).toContain("$7.93");
+    const pdf = await buildCustomerQuotePdfDoc(old, ilContractor, null, DEFAULT_PDF_SETTINGS);
+    expect(pdf.renderedText).toContain("$7.93");
+    expect(pdf.renderedText).not.toContain("$7.94");
+    const ambiguous = makeQuote({ lineItems: [makeLine({ unitPriceCents: 10250 })] }, { ...usContractor, vatPercent: 8.2 });
+    delete ambiguous.customerQuote!.rounding;
+    expect(() => buildFollowUpMessage(ambiguous, ilContractor, null)).toThrow(/duplicate/i);
+    await expect(buildCustomerQuotePdfDoc(ambiguous, ilContractor, null)).rejects.toThrow(/duplicate/i);
+  });
+
   function installation(valvePrice: number | null) {
     return makeQuote({
       status: "draft_local",

@@ -62,7 +62,10 @@ export function lineAmountCents(item: {
   if (cents == null || !Number.isFinite(cents) || cents <= 0) {
     return 0;
   }
-  return Math.round(qty * cents);
+  // Use exact hundredths for stored quantities without truncating higher-precision inputs.
+  const hundredths = Math.round(qty * 100);
+  if (hundredths / 100 !== qty || !Number.isInteger(cents)) return Math.round(qty * cents);
+  return Math.floor((hundredths * cents + 50) / 100);
 }
 
 export function optionGroupMembers<T extends OptionLineFields>(

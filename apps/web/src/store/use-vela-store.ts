@@ -11,7 +11,7 @@ import {
 import { getStarterCatalogForTrade } from "../data/starter-catalog";
 import { sameCustomerQuote } from "../domain/customer-version";
 import { clearAllLocalData, velaDb } from "../db/vela-db";
-import { buildDuplicateDraft, isFrozenStatus, quoteShareError, quoteTotalCents, toCustomerQuotePayload } from "../domain/quote-logic";
+import { buildDuplicateDraft, customerTotalError, isFrozenStatus, quoteShareError, quoteTotalCents, toCustomerQuotePayload } from "../domain/quote-logic";
 import type {
   CatalogItem,
   ContractorProfile,
@@ -1241,6 +1241,8 @@ export const useVelaStore = create<VelaState>((set, get) => {
       if (syncSingleFlight) await syncSingleFlight;
       const draft = await currentShareDraft(localId, reviewed);
       const expected = toCustomerQuotePayload(draft, profile);
+      const totalError = customerTotalError(expected);
+      if (totalError) throw new Error(totalError);
       let approvalUrl: string;
       let customerQuote = expected;
       if (get().demoMode) {
@@ -1258,8 +1260,9 @@ export const useVelaStore = create<VelaState>((set, get) => {
           await velaDb.quotes.update(localId, { serverId });
           await currentShareDraft(localId, draft);
         }
-        if (draft.localDirty || !draft.serverRevision || !draft.serverId) {
-          const updated = await api.updateQuote(serverId, toPutBody(draft));
+        const needsSave = draft.localDirty || !draft.serverRevision || !draft.serverId;
+        if (needsSave || draft.totalCents !== expected.totalCents) {
+          const updated = await api.updateQuote(serverId, needsSave ? toPutBody(draft) : { totalCents: expected.totalCents });
           await velaDb.transaction("rw", velaDb.quotes, async () => {
             const latest = await currentShareDraft(localId, draft);
             const mapped = mapServerQuoteToLocal(updated.quote, latest);
