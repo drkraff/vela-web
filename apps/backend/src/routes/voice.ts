@@ -10,12 +10,21 @@ import type { VoiceStatusResponse } from '../types/voice.js';
 import { quoteLifecycleConflict } from '../quotes/lifecycle-error.js';
 import { parseQuoteServerId, parseVoiceClientKey, resolveVoiceUploadQuote } from '../voice/upload-quote.js';
 import { cancelSupersededVoiceJob } from '../voice/cancel-voice-job.js';
-import { normalizeAudioMime, voiceAudioMimeError, voiceAudioR2Key } from '../voice/audio-upload.js';
+import {
+  VOICE_AUDIO_BYTES_ERROR,
+  audioBytesMatchMime,
+  createVoiceUploadLimiter,
+  normalizeAudioMime,
+  voiceAudioMimeError,
+  voiceAudioR2Key,
+} from '../voice/audio-upload.js';
 import { failedVoiceStatusPayload, voiceJobStateIsFailed } from '../voice/ai-failure.js';
 import { voiceFeatureGate } from '../env/optional-features.js';
 import { createVoiceDraftHandler } from './voice-draft.js';
 
 export const router = Router();
+
+const voiceUploadLimiter = createVoiceUploadLimiter();
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -34,6 +43,7 @@ router.post(
   '/upload',
   authenticateToken,
   voiceFeatureGate,
+  voiceUploadLimiter,
   upload.single('audio'),
   async (req: Request, res: Response): Promise<void> => {
     let quoteId: string | undefined;
@@ -48,6 +58,16 @@ router.post(
       const mimeError = voiceAudioMimeError(req.file.mimetype);
       if (mimeError) {
         res.status(400).json({ error: mimeError });
+        return;
+      }
+
+      if (req.file.size === 0 || req.file.buffer.length === 0) {
+        res.status(400).json({ error: 'Audio file required' });
+        return;
+      }
+
+      if (!audioBytesMatchMime(req.file.buffer, req.file.mimetype)) {
+        res.status(400).json({ error: VOICE_AUDIO_BYTES_ERROR });
         return;
       }
 
@@ -101,8 +121,8 @@ router.post(
         jobEnqueued = true;
 
         await query(
-          `UPDATE quotes SET voice_job_id = $1 WHERE id = $2`,
-          [jobId, quoteId]
+          `UPDATE quotes SET voice_job_id = $1 WHERE id = $2 AND contractor_id = $3`,
+          [jobId, quoteId, contractorId]
         );
 
         res.status(202).json({ jobId, quoteId });
@@ -113,8 +133,8 @@ router.post(
           if (created) {
             try {
               await query(
-                `UPDATE quotes SET status = 'ai_failed' WHERE id = $1 AND status = 'ai_processing'`,
-                [quoteId]
+                `UPDATE quotes SET status = 'ai_failed' WHERE id = $1 AND contractor_id = $2 AND status = 'ai_processing'`,
+                [quoteId, contractorId]
               );
             } catch (markErr) {
               logRequestFailure(req, markErr, 'Failed to mark quote ai_failed after upload/enqueue error');
