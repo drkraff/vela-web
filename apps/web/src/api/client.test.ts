@@ -162,8 +162,12 @@ describe("mapServerQuoteToLocal", () => {
 
 describe("api.getQuote", () => {
   beforeEach(() => {
+    const tokens = new Map([
+      ["vela_access_token", "test-access"],
+      ["vela_refresh_token", "test-refresh"],
+    ]);
     vi.stubGlobal("localStorage", {
-      getItem: () => null,
+      getItem: (key: string) => tokens.get(key) ?? null,
       setItem: () => {},
       removeItem: () => {},
     });

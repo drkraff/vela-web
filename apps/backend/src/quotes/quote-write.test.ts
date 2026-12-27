@@ -1406,6 +1406,17 @@ describe("applyQuotePut", () => {
     }
   });
 
+  it("protects manual edits on a failed recording from later voice retries when status is omitted", async () => {
+    for (const body of [{ jobTitle: "Manual repair" }, { lineItems: [{ name: "Valve", quantity: 1, unitPriceCents: 7500 }] }]) {
+      const { queryFn, calls } = mockDb({ quote: quoteRow({ status: "ai_failed", total_cents: 0 }), existingLines: [] });
+      const outcome = await applyQuotePut(queryFn, { quoteId: QUOTE_ID, contractorId: CONTRACTOR_ID, body });
+      assert.equal(outcome.status, 200);
+      const update = calls.find(call => call.sql.startsWith("UPDATE quotes"));
+      assert.match(update!.sql, /status = \$/);
+      assert.equal(update!.params?.[0], "draft_local");
+    }
+  });
+
   it("allows line-item replace on ai_failed so the contractor can recover (A-10)", async () => {
     const { queryFn, calls } = mockDb({
       quote: quoteRow({ status: "ai_failed", total_cents: 0 }),

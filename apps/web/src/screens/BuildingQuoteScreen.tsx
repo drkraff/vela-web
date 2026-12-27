@@ -10,38 +10,43 @@ export function BuildingQuoteScreen() {
   const navigate = useNavigate();
   const quote = useVelaStore((s) => s.quotes.find((q) => q.localId === id));
   const isOnline = useVelaStore((s) => s.isOnline);
-  const pollVoiceJob = useVelaStore((s) => s.pollVoiceJob);
+  const queued = useVelaStore((s) => s.syncQueue.some(item => item.entityType === "voice_upload" && item.entityLocalId === id));
   const retryVoiceUpload = useVelaStore((s) => s.retryVoiceUpload);
 
-  const [durationSec, setDurationSec] = useState<number | null>(null);
-  const [elapsedPolls, setElapsedPolls] = useState(0);
+  const [recording, setRecording] = useState<{
+    quoteLocalId: string;
+    durationSec: number | null;
+    hasAudio: boolean;
+  } | null>(null);
+  const [showNextStep, setShowNextStep] = useState(false);
+  const isFailed = quote?.status === "ai_failed";
+  const isProcessing = quote?.status === "ai_processing";
+  const uploaded = !queued && Boolean(quote?.serverId || quote?.voiceJobId);
 
   useEffect(() => {
     if (!id) return;
-    void velaDb.recordings.get(id).then((rec) => {
-      if (rec) setDurationSec(rec.durationSec);
-    });
+    let active = true;
+    void velaDb.recordings.get(id)
+      .catch(() => null)
+      .then((rec) => {
+        if (!active) return;
+        setRecording({
+          quoteLocalId: id,
+          durationSec: rec?.durationSec ?? null,
+          hasAudio: (rec?.blob?.size ?? 0) > 0,
+        });
+      });
+    return () => {
+      active = false;
+    };
   }, [id]);
 
-  // Poll every 1.5s matching the spec
   useEffect(() => {
-    if (!id) return;
-    let cancelled = false;
-
-    const timer = window.setInterval(async () => {
-      if (cancelled) return;
-      const result = await pollVoiceJob(id);
-      setElapsedPolls((n) => n + 1);
-      if (result === "complete" && !cancelled) {
-        navigate(`/draft/${id}`, { replace: true });
-      }
-    }, 1500);
-
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
-  }, [id, navigate, pollVoiceJob]);
+    setShowNextStep(false);
+    if (!isProcessing || !uploaded) return;
+    const timer = window.setTimeout(() => setShowNextStep(true), 4500);
+    return () => window.clearTimeout(timer);
+  }, [id, isProcessing, uploaded]);
 
   useEffect(() => {
     if (quote?.status === "draft_local") {
@@ -49,9 +54,17 @@ export function BuildingQuoteScreen() {
     }
   }, [quote?.status, quote?.localId, navigate]);
 
-  const isFailed = quote?.status === "ai_failed";
-  const uploaded = Boolean(quote?.serverId || quote?.voiceJobId);
-  const step2Done = elapsedPolls >= 3 && uploaded && !isFailed;
+  const savedRecording = recording?.quoteLocalId === id ? recording : null;
+  const hasAudio = savedRecording?.hasAudio;
+  const durationSec = savedRecording?.durationSec;
+  const step2Done = showNextStep && uploaded && isProcessing;
+  const failureMessage = hasAudio
+    ? quote?.failureStage === "mapping"
+      ? "We heard your audio, but had trouble matching the items. You can retry or edit manually."
+      : quote?.failureStage
+        ? "Something went wrong while transcribing. Your original recording is still safely saved on this phone."
+        : "We couldn’t upload this recording. You can play it back and enter the work manually."
+    : "You can edit this quote manually.";
 
   return (
     <div className="vela-shell flex min-h-dvh flex-col justify-between bg-vela-bg px-5 pb-8 safe-top safe-bottom">
@@ -61,9 +74,7 @@ export function BuildingQuoteScreen() {
         </h1>
         <p className="mt-2 text-sm leading-relaxed text-vela-muted">
           {isFailed
-            ? quote?.failureStage === "mapping"
-              ? "We heard your audio, but had trouble matching the items. You can retry or edit manually."
-              : "Something went wrong while transcribing. Your original recording is still safely saved on this phone."
+            ? failureMessage
             : !isOnline && !uploaded
               ? "You’re offline. Your recording is saved on this phone and will upload automatically when signal returns."
               : uploaded
@@ -77,16 +88,18 @@ export function BuildingQuoteScreen() {
               <AlertTriangle className="h-5 w-5 shrink-0" />
               <span className="text-sm font-semibold">Voice processing failed</span>
             </div>
-            {id && <SavedAudioPlayer quoteLocalId={id} label="Listen to your recording" />}
+            {id && hasAudio && <SavedAudioPlayer quoteLocalId={id} label="Listen to your recording" />}
             <div className="flex gap-2.5 pt-2">
-              <button
-                type="button"
-                onClick={() => id && void retryVoiceUpload(id)}
-                className="flex flex-1 min-h-[48px] items-center justify-center gap-2 rounded-xl bg-vela-accent text-sm font-semibold text-black"
-              >
-                <RefreshCw className="h-4 w-4" />
-                Retry recording
-              </button>
+              {id && hasAudio && (
+                <button
+                  type="button"
+                  onClick={() => void retryVoiceUpload(id)}
+                  className="flex flex-1 min-h-[48px] items-center justify-center gap-2 rounded-xl bg-vela-accent text-sm font-semibold text-black"
+                >
+                  <RefreshCw className="h-4 w-4" />
+                  Retry recording
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => id && navigate(`/draft/${id}`, { replace: true })}

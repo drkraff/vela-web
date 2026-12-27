@@ -924,6 +924,7 @@ export async function applyQuotePut(
     return { status: 409, json: { error: "Quote cannot be updated in its current status" } };
   }
 
+  if (current.status === "ai_failed" && parsed.status === undefined) parsed.status = "draft_local";
   if (parsed.status !== undefined) {
     const transition = assertStatusTransition(current.status, parsed.status);
     if (!transition.ok) {

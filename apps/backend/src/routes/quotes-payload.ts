@@ -5,6 +5,7 @@ import { normalizePrivateNote } from "../quotes/private-note.js";
 import { roomsFromDb } from "../quotes/rooms.js";
 import type { QuoteLineItemResponse, QuoteListItemResponse, QuoteResponse } from "../types/quotes.js";
 import { parseAiFailureStage } from "../voice/ai-failure.js";
+import { publicVoiceJobId } from "../voice/upload-quote.js";
 
 export type QuoteRow = {
   id: string;
@@ -16,6 +17,7 @@ export type QuoteRow = {
   updated_at: Date;
   sent_at: Date | null;
   voice_job_id: string | null;
+  client_key?: string | null;
   is_archived: boolean;
   private_note: string | null;
   client_sentence: string | null;
@@ -55,7 +57,7 @@ export const QUOTE_READ_COLUMNS = `${QUOTE_COLUMNS},
 
 /** Active Quotes list (catalog GET analog). Default GET /quotes. */
 export function listQuotesSql(archived: boolean): string {
-  return `SELECT ${QUOTE_READ_COLUMNS}
+  return `SELECT ${QUOTE_READ_COLUMNS}, client_key
        FROM quotes
        WHERE contractor_id = $1 AND is_archived = ${archived ? "TRUE" : "FALSE"}
        ORDER BY created_at DESC`;
@@ -84,7 +86,8 @@ export function quoteRowToResponse(row: QuoteRow): QuoteResponse {
     createdAt: row.created_at.toISOString(),
     updatedAt: row.updated_at.toISOString(),
     sentAt: row.sent_at ? row.sent_at.toISOString() : null,
-    voiceJobId: row.voice_job_id,
+    voiceJobId: publicVoiceJobId(row.voice_job_id, row.status),
+    ...(row.client_key ? { clientKey: row.client_key } : {}),
     isArchived: row.is_archived,
     privateNote: normalizePrivateNote(row.private_note),
     clientSentence: row.client_sentence,

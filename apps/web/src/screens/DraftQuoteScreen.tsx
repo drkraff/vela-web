@@ -423,15 +423,13 @@ export function DraftQuoteScreen() {
         }}
       />
 
-      {/* Saved audio playback when editing an ai_failed quote manually */}
-      {currentQuote.status === "ai_failed" && (
-        <div className="mx-4 mb-3">
-          <SavedAudioPlayer
-            quoteLocalId={currentQuote.localId}
-            label="Play recording while you enter lines"
-          />
-        </div>
-      )}
+      <div className="mx-4 mb-3 empty:hidden">
+        <SavedAudioPlayer
+          key={currentQuote.localId}
+          quoteLocalId={currentQuote.localId}
+          label="Play recording while you enter lines"
+        />
+      </div>
 
       {/* SYNC-05 Review before sending banner */}
       {currentQuote.needsReviewConflict && (

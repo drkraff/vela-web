@@ -1,16 +1,22 @@
 import { Router, Request, Response } from 'express';
 import multer from 'multer';
-import { v4 as uuidv4 } from 'uuid';
 import { authenticateToken } from '../middleware/auth.js';
 import { logRequestFailure } from '../log/logger.js';
 import { uploadToR2, deleteFromR2 } from '../services/r2.js';
 import { boss } from '../workers/voice-processor.js';
-import { query } from '../db/connection.js';
+import { query, withTransaction } from '../db/connection.js';
 import type { VoiceStatusResponse } from '../types/voice.js';
 import { quoteLifecycleConflict } from '../quotes/lifecycle-error.js';
-import { parseQuoteServerId, parseVoiceClientKey, resolveVoiceUploadQuote } from '../voice/upload-quote.js';
+import {
+  isVoiceJobId,
+  parsePreviousVoiceJobId,
+  parseQuoteServerId,
+  parseVoiceClientKey,
+  resolveVoiceUploadQuote,
+} from '../voice/upload-quote.js';
+import { enqueueVoiceUpload } from '../voice/enqueue-upload.js';
 import { cancelSupersededVoiceJob } from '../voice/cancel-voice-job.js';
-import { normalizeAudioMime, voiceAudioMimeError, voiceAudioR2Key } from '../voice/audio-upload.js';
+import { normalizeAudioMime, voiceAudioMimeError } from '../voice/audio-upload.js';
 import { failedVoiceStatusPayload, voiceJobStateIsFailed } from '../voice/ai-failure.js';
 import { voiceFeatureGate } from '../env/optional-features.js';
 import { createVoiceDraftHandler } from './voice-draft.js';
@@ -51,19 +57,26 @@ router.post(
         return;
       }
 
-      const parsedParent = parseQuoteServerId(
-        (req.body as { quoteServerId?: unknown } | undefined)?.quoteServerId,
-      );
+      const body = req.body as { quoteServerId?: unknown; clientKey?: unknown; previousJobId?: unknown } | undefined;
+      const parsedParent = parseQuoteServerId(body?.quoteServerId);
       if (!parsedParent.ok) {
         res.status(400).json({ error: parsedParent.error });
         return;
       }
 
-      const parsedKey = parseVoiceClientKey(
-        (req.body as { clientKey?: unknown } | undefined)?.clientKey,
-      );
+      const parsedKey = parseVoiceClientKey(body?.clientKey);
       if (!parsedKey.ok) {
         res.status(400).json({ error: parsedKey.error });
+        return;
+      }
+
+      const parsedAttempt = parsePreviousVoiceJobId(body?.previousJobId);
+      if (!parsedAttempt.ok) {
+        res.status(400).json({ error: parsedAttempt.error });
+        return;
+      }
+      if (parsedAttempt.previousJobId && !parsedParent.quoteServerId && !parsedKey.clientKey) {
+        res.status(400).json({ error: 'A retry requires quoteServerId or clientKey' });
         return;
       }
 
@@ -72,64 +85,36 @@ router.post(
         contractorId,
         parsedParent.quoteServerId,
         parsedKey.clientKey,
+        parsedAttempt.previousJobId,
       );
       if (!resolved.ok) {
-        res.status(resolved.status).json({ error: resolved.error });
+        res.status(resolved.status).json(resolved.status === 503
+          ? { error: resolved.error, code: resolved.code, quoteId: resolved.quoteId }
+          : { error: resolved.error });
         return;
       }
       quoteId = resolved.quoteId;
-      const created = resolved.created;
-      await cancelSupersededVoiceJob(
-        (queue, id) => boss.cancel(queue, id),
-        resolved.supersededJobId,
-      );
-      if (resolved.replayJobId) {
+      if ('replayJobId' in resolved) {
         res.status(202).json({ jobId: resolved.replayJobId, quoteId });
         return;
       }
 
-      const audioMime = normalizeAudioMime(req.file.mimetype);
-      const r2Key = voiceAudioR2Key(contractorId, uuidv4(), audioMime);
-
-      let audioUploaded = false;
-      let jobEnqueued = false;
-      try {
-        await uploadToR2(r2Key, req.file.buffer, audioMime);
-        audioUploaded = true;
-
-        const jobId = await boss.send('voice-process', { quoteId, contractorId, r2Key, audioMime });
-        jobEnqueued = true;
-
-        await query(
-          `UPDATE quotes SET voice_job_id = $1 WHERE id = $2`,
-          [jobId, quoteId]
-        );
-
-        res.status(202).json({ jobId, quoteId });
-      } catch (pipelineErr) {
-        // If the job never queued, a brand-new quote would otherwise sit in
-        // ai_processing forever. Reused quotes may already have a running job.
-        if (!jobEnqueued) {
-          if (created) {
-            try {
-              await query(
-                `UPDATE quotes SET status = 'ai_failed' WHERE id = $1 AND status = 'ai_processing'`,
-                [quoteId]
-              );
-            } catch (markErr) {
-              logRequestFailure(req, markErr, 'Failed to mark quote ai_failed after upload/enqueue error');
-            }
-          }
-          if (audioUploaded) {
-            try {
-              await deleteFromR2(r2Key);
-            } catch (deleteErr) {
-              logRequestFailure(req, deleteErr, 'Failed to delete orphaned R2 audio after enqueue error');
-            }
-          }
-        }
-        throw pipelineErr;
-      }
+      const jobId = await enqueueVoiceUpload(
+        {
+          query,
+          withTransaction,
+          sendJob: (queue, data, options) => boss.send(queue, data, options),
+          uploadAudio: uploadToR2,
+          deleteAudio: deleteFromR2,
+          logCleanupFailure: (error, message) => logRequestFailure(req, error, message),
+        },
+        contractorId,
+        resolved.claim,
+        req.file.buffer,
+        normalizeAudioMime(req.file.mimetype),
+      );
+      await cancelSupersededVoiceJob((queue, id) => boss.cancel(queue, id), resolved.claim.previousJobId);
+      res.status(202).json({ jobId, quoteId });
     } catch (err) {
       const locked = quoteLifecycleConflict(err);
       if (locked) {
@@ -153,6 +138,10 @@ router.get('/status/:jobId', authenticateToken, async (req: Request, res: Respon
   try {
     const contractorId = req.contractor!.contractorId;
     const { jobId } = req.params as { jobId: string };
+    if (!isVoiceJobId(jobId)) {
+      res.status(404).json({ error: 'Job not found' });
+      return;
+    }
 
     // Verify the quote belongs to the requesting contractor
     const ownershipResult = await query(
@@ -178,7 +167,7 @@ router.get('/status/:jobId', authenticateToken, async (req: Request, res: Respon
     // Fetch job from pg-boss
     const job = await boss.getJobById('voice-process', jobId);
 
-    if (!job) {
+    if (!job || (quoteRow.status === 'draft_local' && job.state !== 'completed')) {
       res.status(404).json({ error: 'Job not found' });
       return;
     }
