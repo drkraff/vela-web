@@ -138,42 +138,110 @@ describe("applyQuoteArchivePatch", () => {
 });
 
 describe("applyQuoteDelete", () => {
-  it("deletes a tenant-owned archived quote", async () => {
+  it("deletes a tenant-owned archived quote and cleans up its R2 photo objects", async () => {
     const calls: Array<{ sql: string; params: unknown[] | undefined }> = [];
+    const deletedKeys: string[] = [];
+    const key1 = `photos/${CONTRACTOR_ID}/cccccccc-cccc-4ccc-8ccc-cccccccccccc.jpg`;
+    const key2 = `photos/${CONTRACTOR_ID}/dddddddd-dddd-4ddd-8ddd-dddddddddddd.png`;
     const outcome = await applyQuoteDelete(
       async (sql, params) => {
         calls.push({ sql, params });
+        if (sql.includes("FROM quote_attachments")) {
+          return { rows: [{ r2_key: key1 }, { r2_key: key2 }] };
+        }
         return { rows: [{ id: QUOTE_ID }] };
       },
       { quoteId: QUOTE_ID, contractorId: CONTRACTOR_ID },
+      {
+        deleteFromR2: async (key) => {
+          deletedKeys.push(key);
+        },
+      },
     );
     assert.deepEqual(outcome, { status: 200, json: { deleted: true } });
-    assert.equal(calls.length, 1);
-    assert.match(calls[0]?.sql ?? "", /DELETE FROM quotes/);
-    assert.match(calls[0]?.sql ?? "", /is_archived = TRUE/);
+    assert.equal(calls.length, 2);
+    assert.match(calls[0]?.sql ?? "", /SELECT r2_key FROM quote_attachments/);
+    assert.match(calls[0]?.sql ?? "", /contractor_id = \$2/);
     assert.deepEqual(calls[0]?.params, [QUOTE_ID, CONTRACTOR_ID]);
+    assert.match(calls[1]?.sql ?? "", /DELETE FROM quotes/);
+    assert.match(calls[1]?.sql ?? "", /is_archived = TRUE/);
+    assert.deepEqual(calls[1]?.params, [QUOTE_ID, CONTRACTOR_ID]);
+    assert.deepEqual(deletedKeys, [key1, key2]);
   });
 
-  it("returns 409 when the quote exists but is not archived", async () => {
-    let step = 0;
+  it("returns 409 without deleting R2 objects when the quote is not archived", async () => {
+    const deletedKeys: string[] = [];
     const outcome = await applyQuoteDelete(
-      async () => {
-        step += 1;
-        return step === 1 ? { rows: [] } : { rows: [{ is_archived: false }] };
+      async (sql) => {
+        if (sql.includes("FROM quote_attachments")) {
+          return { rows: [{ r2_key: `photos/${CONTRACTOR_ID}/cccccccc-cccc-4ccc-8ccc-cccccccccccc.jpg` }] };
+        }
+        if (sql.includes("DELETE FROM quotes")) {
+          return { rows: [] };
+        }
+        return { rows: [{ is_archived: false }] };
       },
       { quoteId: QUOTE_ID, contractorId: CONTRACTOR_ID },
+      {
+        deleteFromR2: async (key) => {
+          deletedKeys.push(key);
+        },
+      },
     );
     assert.deepEqual(outcome, {
       status: 409,
       json: { error: "Only archived quotes can be deleted" },
     });
+    assert.deepEqual(deletedKeys, []);
   });
 
-  it("returns 404 when the quote does not exist for this contractor", async () => {
+  it("returns 404 without deleting R2 objects when the quote does not exist for this contractor", async () => {
+    const deletedKeys: string[] = [];
     const outcome = await applyQuoteDelete(
-      async () => ({ rows: [] }),
+      async (sql) => {
+        if (sql.includes("FROM quote_attachments")) {
+          return { rows: [{ r2_key: `photos/${CONTRACTOR_ID}/cccccccc-cccc-4ccc-8ccc-cccccccccccc.jpg` }] };
+        }
+        return { rows: [] };
+      },
       { quoteId: QUOTE_ID, contractorId: OTHER_CONTRACTOR_ID },
+      {
+        deleteFromR2: async (key) => {
+          deletedKeys.push(key);
+        },
+      },
     );
     assert.deepEqual(outcome, { status: 404, json: { error: "Quote not found" } });
+    assert.deepEqual(deletedKeys, []);
+  });
+
+  it("still returns 200 and warns when R2 cleanup fails after deleting an archived quote", async () => {
+    const key1 = `photos/${CONTRACTOR_ID}/cccccccc-cccc-4ccc-8ccc-cccccccccccc.jpg`;
+    const key2 = `photos/${CONTRACTOR_ID}/dddddddd-dddd-4ddd-8ddd-dddddddddddd.png`;
+    const deletedKeys: string[] = [];
+    const warnings: { msg: string; r2Key: string; error: { name: string; message: string } }[] = [];
+    const outcome = await applyQuoteDelete(
+      async (sql) => {
+        if (sql.includes("FROM quote_attachments")) {
+          return { rows: [{ r2_key: key1 }, { r2_key: key2 }] };
+        }
+        return { rows: [{ id: QUOTE_ID }] };
+      },
+      { quoteId: QUOTE_ID, contractorId: CONTRACTOR_ID },
+      {
+        deleteFromR2: async (key) => {
+          if (key === key1) throw new Error("r2 down");
+          deletedKeys.push(key);
+        },
+        warnOrphan: (fields) => {
+          warnings.push(fields);
+        },
+      },
+    );
+    assert.deepEqual(outcome, { status: 200, json: { deleted: true } });
+    assert.deepEqual(deletedKeys, [key2]);
+    assert.equal(warnings.length, 1);
+    assert.equal(warnings[0]?.msg, "orphaned_photo_object");
+    assert.equal(warnings[0]?.r2Key, key1);
   });
 });
