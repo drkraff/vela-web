@@ -9,6 +9,7 @@ export const AUTH_RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
  * legitimate signup (one request, a few retries) without opening account spam.
  */
 export const AUTH_RATE_LIMIT_MAX = 6;
+export const LOGOUT_RATE_LIMIT_MAX = 30;
 
 export const AUTH_RATE_LIMIT_MESSAGE = {
   error: "Too many attempts, please try again later",
@@ -34,3 +35,14 @@ export function createAuthLimiter(
 
 /** Shared instance used by register, login, and refresh. */
 export const authLimiter = createAuthLimiter();
+
+export function createLogoutLimiter(
+  overrides: AuthLimiterOverrides = {},
+): RateLimitRequestHandler {
+  return createAuthLimiter({
+    max: LOGOUT_RATE_LIMIT_MAX,
+    ...overrides,
+  });
+}
+
+export const logoutLimiter = createLogoutLimiter();
