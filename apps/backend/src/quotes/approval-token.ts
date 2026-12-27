@@ -47,6 +47,9 @@ export const LOCAL_PUBLIC_BASE_URL = "http://localhost:3000";
 export const PUBLIC_BASE_URL_REQUIRED_ERROR =
   "PUBLIC_BASE_URL must be set in production";
 
+export const PUBLIC_BASE_URL_HTTPS_REQUIRED_ERROR =
+  "PUBLIC_BASE_URL must use https:// in production";
+
 export const PUBLIC_BASE_URL_MISSING_MSG = "public_base_url_missing";
 
 /**
@@ -58,8 +61,13 @@ export function publicBaseUrlConfigError(
   nodeEnv: string | undefined,
 ): string | null {
   if (nodeEnv !== "production") return null;
-  if (envValue !== undefined && envValue.trim() !== "") return null;
-  return PUBLIC_BASE_URL_REQUIRED_ERROR;
+  if (envValue === undefined || envValue.trim() === "") {
+    return PUBLIC_BASE_URL_REQUIRED_ERROR;
+  }
+  if (/^http:\/\//i.test(envValue.trim())) {
+    return PUBLIC_BASE_URL_HTTPS_REQUIRED_ERROR;
+  }
+  return null;
 }
 
 /**

@@ -10,6 +10,7 @@ import {
   isApprovalTokenShape,
   LOCAL_PUBLIC_BASE_URL,
   logMissingPublicBaseUrl,
+  PUBLIC_BASE_URL_HTTPS_REQUIRED_ERROR,
   PUBLIC_BASE_URL_MISSING_MSG,
   PUBLIC_BASE_URL_REQUIRED_ERROR,
   resolvePublicBaseUrl,
@@ -104,6 +105,25 @@ describe("resolvePublicBaseUrl", () => {
       },
     );
   });
+
+  it("throws in production when PUBLIC_BASE_URL uses http:// but allows it outside production", () => {
+    assert.throws(
+      () => resolvePublicBaseUrl("http://vela.example", "production"),
+      new RegExp(PUBLIC_BASE_URL_HTTPS_REQUIRED_ERROR),
+    );
+    assert.throws(
+      () => resolvePublicBaseUrl(" HTTP://vela.example/ ", "production"),
+      new RegExp(PUBLIC_BASE_URL_HTTPS_REQUIRED_ERROR),
+    );
+    assert.equal(
+      resolvePublicBaseUrl("http://localhost:3000", "development"),
+      "http://localhost:3000",
+    );
+    assert.equal(
+      resolvePublicBaseUrl("http://vela.example/", "test"),
+      "http://vela.example",
+    );
+  });
 });
 
 describe("logMissingPublicBaseUrl", () => {
@@ -115,18 +135,28 @@ describe("logMissingPublicBaseUrl", () => {
     logMissingPublicBaseUrl({ NODE_ENV: "production" }, write);
     logMissingPublicBaseUrl({ NODE_ENV: "production", PUBLIC_BASE_URL: "  " }, write);
     logMissingPublicBaseUrl(
+      { NODE_ENV: "production", PUBLIC_BASE_URL: "http://quotes.example" },
+      write,
+    );
+    logMissingPublicBaseUrl(
       { NODE_ENV: "production", PUBLIC_BASE_URL: "https://quotes.example" },
       write,
     );
     logMissingPublicBaseUrl({ NODE_ENV: "development" }, write);
+    logMissingPublicBaseUrl({ NODE_ENV: "development", PUBLIC_BASE_URL: "http://localhost:3000" }, write);
     logMissingPublicBaseUrl({}, write);
-    assert.equal(lines.length, 2);
+    assert.equal(lines.length, 3);
     assert.deepEqual(lines[0], {
       level: "error",
       msg: PUBLIC_BASE_URL_MISSING_MSG,
       error: PUBLIC_BASE_URL_REQUIRED_ERROR,
     });
     assert.equal(lines[1]?.msg, PUBLIC_BASE_URL_MISSING_MSG);
+    assert.deepEqual(lines[2], {
+      level: "error",
+      msg: PUBLIC_BASE_URL_MISSING_MSG,
+      error: PUBLIC_BASE_URL_HTTPS_REQUIRED_ERROR,
+    });
   });
 });
 

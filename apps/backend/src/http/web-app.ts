@@ -25,11 +25,26 @@ export function isApiPath(reqPath: string): boolean {
  * Optional CORS for split-origin dev (e.g. Vite localhost:5173) or separate
  * frontend hosting. Same-origin production deploys need no CORS_ORIGIN env var.
  */
-export function applyCors(app: Express, corsOriginRaw: string | undefined): void {
-  const allowed = (corsOriginRaw ?? "")
+export const PWA_CONTENT_SECURITY_POLICY =
+  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' data:; font-src 'self' data:; worker-src 'self'; manifest-src 'self'; form-action 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'";
+
+export const CORS_WILDCARD_IGNORED_MSG = "cors_wildcard_ignored_in_production";
+
+export function applyCors(
+  app: Express,
+  corsOriginRaw: string | undefined,
+  nodeEnv: string | undefined = process.env["NODE_ENV"],
+  warn?: (msg: string) => void,
+): void {
+  const rawAllowed = (corsOriginRaw ?? "")
     .split(",")
     .map((entry) => entry.trim())
     .filter(Boolean);
+  if (nodeEnv === "production" && rawAllowed.includes("*")) {
+    warn?.(CORS_WILDCARD_IGNORED_MSG);
+  }
+  const allowed =
+    nodeEnv === "production" ? rawAllowed.filter((entry) => entry !== "*") : rawAllowed;
   if (allowed.length === 0) return;
 
   const allowAll = allowed.includes("*");
@@ -67,6 +82,7 @@ export function mountWebApp(app: Express, distDir: string): boolean {
     express.static(distDir, {
       index: false,
       setHeaders: (res, filePath) => {
+        res.setHeader("Content-Security-Policy", PWA_CONTENT_SECURITY_POLICY);
         const normalized = filePath.replace(/\\/g, "/");
         if (normalized.includes("/assets/")) {
           res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
@@ -86,6 +102,7 @@ export function mountWebApp(app: Express, distDir: string): boolean {
       next();
       return;
     }
+    res.setHeader("Content-Security-Policy", PWA_CONTENT_SECURITY_POLICY);
     res.setHeader("Cache-Control", "no-cache");
     res.sendFile(indexHtml);
   });
