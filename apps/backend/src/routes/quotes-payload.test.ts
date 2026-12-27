@@ -54,6 +54,21 @@ function lineItemRow(overrides: Partial<QuoteLineItemRow> = {}): QuoteLineItemRo
 }
 
 describe("quoteRowToResponse", () => {
+  it("returns the upload key to the contractor and keeps pending jobs private", () => {
+    for (const sql of [LIST_ACTIVE_QUOTES_SQL, LIST_ARCHIVED_QUOTES_SQL]) {
+      assert.match(sql, /\bclient_key\b/);
+      assert.match(sql, /WHERE contractor_id = \$1/);
+    }
+    const job = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    const row = quoteRow({ status: "ai_processing", client_key: "local-upload", voice_job_id: `pending:${job}` });
+    assert.equal(quoteRowToResponse(row).clientKey, "local-upload");
+    assert.equal(quoteRowToResponse(row).voiceJobId, null);
+    assert.equal(quoteRowToResponse({ ...row, status: "ai_failed" }).voiceJobId, job);
+    const customer = toCustomerQuotePayload({ ...quoteRowToResponse(row), lineItems: [] });
+    assert.equal("clientKey" in customer, false);
+    assert.equal("voiceJobId" in customer, false);
+  });
+
   it("includes voiceJobId so a client hydrate can resume polling", () => {
     const row = quoteRow({
       status: "ai_processing",

@@ -24,6 +24,7 @@ export interface QuoteResponse {
   updatedAt: string;
   sentAt: string | null;
   voiceJobId: string | null;
+  clientKey?: string;
   isArchived: boolean;
   /** Contractor-only. Never copy into a customer PDF/SMS/approval payload. */
   privateNote: string | null;

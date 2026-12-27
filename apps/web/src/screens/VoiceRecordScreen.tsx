@@ -30,6 +30,9 @@ export function VoiceRecordScreen() {
   const navigate = useNavigate();
   const demoMode = useVelaStore((s) => s.demoMode);
   const saveVoiceRecordingAndQueue = useVelaStore((s) => s.saveVoiceRecordingAndQueue);
+  const beginCapture = useVelaStore((s) => s.beginVoiceCapture);
+  const setToast = useVelaStore((s) => s.setToast);
+  useEffect(beginCapture, [beginCapture]);
 
   const [state, setState] = useState<"starting" | "recording" | "paused" | "denied" | "saving">(
     "starting",
@@ -90,9 +93,16 @@ export function VoiceRecordScreen() {
           setState("saving");
           const actualMime = recorder.mimeType || mimeRef.current || "audio/webm";
           const blob = new Blob(chunksRef.current, { type: actualMime });
-          const quote = await saveVoiceRecordingAndQueue(blob, actualMime, secondsRef.current);
-          if (active && !cancelledRef.current) {
-            navigate(`/building/${quote.localId}`, { replace: true });
+          try {
+            const quote = await saveVoiceRecordingAndQueue(blob, actualMime, secondsRef.current);
+            if (active && !cancelledRef.current) {
+              navigate(`/building/${quote.localId}`, { replace: true });
+            }
+          } catch {
+            if (active && !cancelledRef.current) {
+              setToast("Recording could not be saved. Check your account and device storage.");
+              navigate("/", { replace: true });
+            }
           }
         };
 
@@ -166,7 +176,7 @@ export function VoiceRecordScreen() {
       }
       cleanupAudio();
     };
-  }, [navigate, saveVoiceRecordingAndQueue]);
+  }, [navigate, saveVoiceRecordingAndQueue, setToast]);
 
   function handleStop() {
     if (recorderRef.current && recorderRef.current.state !== "inactive") {

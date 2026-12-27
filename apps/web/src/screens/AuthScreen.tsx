@@ -45,6 +45,8 @@ export function AuthScreen() {
     try {
       await enterDemoMode();
       navigate("/", { replace: true });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not start the preview.");
     } finally {
       setLoading(false);
     }

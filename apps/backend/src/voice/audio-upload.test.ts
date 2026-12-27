@@ -37,11 +37,17 @@ describe("voice upload route", () => {
   it("checks the mime and builds the key before uploadToR2", () => {
     const source = readFileSync(path.join(here, "../routes/voice.ts"), "utf8");
     const route = source.slice(source.indexOf("'/upload'"));
+    const enqueue = readFileSync(path.join(here, "enqueue-upload.ts"), "utf8");
     const mimeAt = route.indexOf("voiceAudioMimeError(");
-    const keyAt = route.indexOf("voiceAudioR2Key(");
-    const uploadAt = route.indexOf("uploadToR2(");
+    const claimAt = route.indexOf("resolveVoiceUploadQuote(");
+    const enqueueAt = route.indexOf("enqueueVoiceUpload(");
+    const keyAt = enqueue.indexOf("voiceAudioR2Key(");
+    const uploadAt = enqueue.indexOf("deps.uploadAudio(");
     assert.ok(mimeAt >= 0);
-    assert.ok(keyAt > mimeAt);
+    assert.ok(claimAt > mimeAt);
+    assert.ok(enqueueAt > claimAt);
+    assert.match(route.slice(enqueueAt), /uploadAudio:\s*uploadToR2/);
+    assert.ok(keyAt >= 0);
     assert.ok(uploadAt > keyAt);
   });
 });

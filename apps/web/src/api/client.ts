@@ -17,9 +17,19 @@ const API_BASE = (import.meta.env.VITE_API_URL as string | undefined)?.replace(/
 
 const ACCESS_KEY = "vela_access_token";
 const REFRESH_KEY = "vela_refresh_token";
+const REFRESH_STARTED_KEY = "vela_refresh_started_at";
+const REFRESH_LOCK = "vela-auth-refresh";
+const REFRESH_RETRY_DELAYS_MS = [1_000, 5_000, 15 * 60_000];
+const REFRESH_REUSE_WINDOW_MS = 25_000;
 
 type StoredTokens = { accessToken: string | null; refreshToken: string | null };
-type AuthSession = { tokens: StoredTokens; refreshInFlight?: Promise<void> };
+type RefreshAttempt = { promise: Promise<void>; waiters: Set<AbortSignal | null | undefined> };
+type AuthSession = {
+  tokens: StoredTokens;
+  refreshInFlight?: RefreshAttempt;
+  refreshFailure?: { error: ApiError; failures: number; retryAt: number };
+  rejection?: ApiError;
+};
 let activeSession: AuthSession | null = null;
 
 export function getStoredTokens(): StoredTokens {
@@ -32,6 +42,7 @@ export function getStoredTokens(): StoredTokens {
 function writeStoredTokens(accessToken: string, refreshToken: string): void {
   localStorage.setItem(ACCESS_KEY, accessToken);
   localStorage.setItem(REFRESH_KEY, refreshToken);
+  localStorage.removeItem(REFRESH_STARTED_KEY);
 }
 
 export function setStoredTokens(accessToken: string, refreshToken: string): void {
@@ -42,12 +53,13 @@ export function setStoredTokens(accessToken: string, refreshToken: string): void
 export function clearStoredTokens(): void {
   localStorage.removeItem(ACCESS_KEY);
   localStorage.removeItem(REFRESH_KEY);
+  localStorage.removeItem(REFRESH_STARTED_KEY);
   activeSession = null;
 }
 
 export class ApiError extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, readonly pendingVoiceQuoteId?: string) {
     super(message);
     this.status = status;
   }
@@ -68,34 +80,115 @@ function getAuthSession(): AuthSession {
   return activeSession;
 }
 
-function refreshAccessToken(session: AuthSession): Promise<void> {
-  const { refreshToken } = session.tokens;
-  if (!refreshToken) return Promise.resolve();
-
-  session.refreshInFlight ??= (async () => {
-    try {
-      const res = await fetch(`${API_BASE}/auth/refresh`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ refreshToken }),
-      });
-      if (!res.ok) return;
-      const { accessToken, refreshToken: nextRefresh } = (await res.json()) as Partial<StoredTokens>;
-      if (accessToken && nextRefresh && getAuthSession() === session) {
-        writeStoredTokens(accessToken, nextRefresh);
-        session.tokens = { accessToken, refreshToken: nextRefresh };
-      }
-    } catch {
-      return;
-    }
-  })().finally(() => { session.refreshInFlight = undefined; });
-  return session.refreshInFlight;
+function expiredSession(): ApiError {
+  return new ApiError(401, "Session expired. Please sign in again.");
 }
 
-function requireActiveRequest(session: AuthSession, signal?: AbortSignal | null): void {
-  if (signal?.aborted || getAuthSession() !== session) {
+function rejectSession(session: AuthSession): never {
+  requireActiveRequest(session);
+  const error = expiredSession();
+  session.rejection = error;
+  onUnauthorizedCallback?.();
+  throw error;
+}
+
+function deferRefresh(session: AuthSession, response?: Response): never {
+  const status = response && (response.status === 429 || response.status >= 500)
+    ? response.status
+    : 503;
+  const error = new ApiError(status, "Unable to refresh your session right now. Please try again.");
+  const failures = Math.min((session.refreshFailure?.failures ?? 0) + 1, REFRESH_RETRY_DELAYS_MS.length);
+  const now = Date.now();
+  const retryAfter = response?.headers.get("Retry-After");
+  let retryAt = now + REFRESH_RETRY_DELAYS_MS[failures - 1];
+  if (retryAfter) {
+    const seconds = Number(retryAfter);
+    const serverRetryAt = Number.isFinite(seconds) ? now + seconds * 1_000 : Date.parse(retryAfter);
+    if (Number.isFinite(serverRetryAt)) retryAt = Math.max(retryAt, serverRetryAt);
+  }
+  const started = localStorage.getItem(REFRESH_STARTED_KEY);
+  if (started !== null) retryAt = Math.min(retryAt, Number(started) + REFRESH_REUSE_WINDOW_MS);
+  session.refreshFailure = { error, failures, retryAt };
+  throw error;
+}
+
+async function rotateSession(session: AuthSession): Promise<void> {
+  requireActiveRequest(session);
+  const { refreshToken } = session.tokens;
+  if (!refreshToken) rejectSession(session);
+
+  const started = localStorage.getItem(REFRESH_STARTED_KEY);
+  const now = Date.now();
+  if (started !== null) {
+    const startedAt = Number(started);
+    if (!Number.isFinite(startedAt) || now < startedAt || now - startedAt >= REFRESH_REUSE_WINDOW_MS) {
+      rejectSession(session);
+    }
+  } else {
+    localStorage.setItem(REFRESH_STARTED_KEY, String(now));
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 15_000);
+  try {
+    const response = await fetch(`${API_BASE}/auth/refresh`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ refreshToken }),
+      signal: controller.signal,
+    }).catch(() => null);
+    requireActiveRequest(session);
+    if (!response) deferRefresh(session);
+
+    if (response.status === 401) rejectSession(session);
+    if (!response.ok) {
+      if (response.status === 400 || response.status === 403) {
+        const payload = await response.json().catch(() => null) as { error?: unknown } | null;
+        requireActiveRequest(session);
+        if (payload?.error === "Invalid or expired refresh token") rejectSession(session);
+      }
+      if (started === null && response.status === 429) localStorage.removeItem(REFRESH_STARTED_KEY);
+      deferRefresh(session, response);
+    }
+
+    const payload = await response.json().catch(() => null) as Partial<StoredTokens> | null;
+    requireActiveRequest(session);
+    if (typeof payload?.accessToken !== "string" || !payload.accessToken ||
+        typeof payload.refreshToken !== "string" || !payload.refreshToken) {
+      deferRefresh(session);
+    }
+    writeStoredTokens(payload.accessToken, payload.refreshToken);
+    session.tokens = { accessToken: payload.accessToken, refreshToken: payload.refreshToken };
+    session.refreshFailure = undefined;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function refreshAccessToken(session: AuthSession, signal?: AbortSignal | null): Promise<void> {
+  if (session.refreshInFlight) {
+    session.refreshInFlight.waiters.add(signal);
+    return session.refreshInFlight.promise;
+  }
+  const waiters = new Set([signal]);
+  const rotate = async () => {
+    if ([...waiters].every(waiter => waiter?.aborted)) {
+      throw new DOMException("Request cancelled.", "AbortError");
+    }
+    await rotateSession(session);
+  };
+  const locks = typeof navigator === "undefined" ? undefined : navigator.locks;
+  const promise = Promise.resolve(locks ? locks.request(REFRESH_LOCK, rotate) : rotate())
+    .finally(() => { session.refreshInFlight = undefined; });
+  session.refreshInFlight = { promise, waiters };
+  return promise;
+}
+
+function requireActiveRequest(session: AuthSession | null, signal?: AbortSignal | null): void {
+  if (signal?.aborted || (session && getAuthSession() !== session)) {
     throw new DOMException("Request cancelled.", "AbortError");
   }
+  if (session?.rejection) throw session.rejection;
 }
 
 function waitForRefresh(refresh: Promise<void>, signal: AbortSignal): Promise<void> {
@@ -103,72 +196,77 @@ function waitForRefresh(refresh: Promise<void>, signal: AbortSignal): Promise<vo
     const cancel = () => reject(new DOMException("Request cancelled.", "AbortError"));
     if (signal.aborted) {
       cancel();
-      return;
+    } else {
+      signal.addEventListener("abort", cancel, { once: true });
     }
-    signal.addEventListener("abort", cancel, { once: true });
-    void refresh.then(() => {
+    void refresh.then(resolve, reject).finally(() => {
       signal.removeEventListener("abort", cancel);
-      resolve();
     });
   });
 }
 
 export async function apiFetch<T>(
   path: string,
-  options: RequestInit & { skipAuth?: boolean; backgroundPoll?: boolean } = {},
+  options: RequestInit & { skipAuth?: boolean } = {},
 ): Promise<T> {
-  const { skipAuth, backgroundPoll, headers: rawHeaders, ...rest } = options;
+  const { skipAuth, headers: rawHeaders, ...rest } = options;
   const headers = new Headers(rawHeaders ?? {});
   const isFormData = typeof FormData !== "undefined" && rest.body instanceof FormData;
   if (!isFormData && !headers.has("Content-Type") && rest.body !== undefined) {
     headers.set("Content-Type", "application/json");
   }
 
-  const session = getAuthSession();
-  const tokens = session.tokens;
-  const { accessToken } = tokens;
-  if (!skipAuth && accessToken) {
-    headers.set("Authorization", `Bearer ${accessToken}`);
-  }
+  const session = skipAuth ? null : getAuthSession();
+  const tokens = session?.tokens;
+  const canRefresh = session && !path.startsWith("/auth/");
+  requireActiveRequest(session, rest.signal);
+  if (tokens?.accessToken) headers.set("Authorization", `Bearer ${tokens.accessToken}`);
+  if (canRefresh && !tokens?.refreshToken && !headers.has("Authorization")) throw expiredSession();
 
-  let res = await fetch(`${API_BASE}${path}`, { ...rest, headers });
-
-  // Never treat /auth/* 401s as session expiry
-  const isAuthPath = path.startsWith("/auth/");
-  if (res.status === 401 && !skipAuth && !isAuthPath) {
+  try {
+    let res = await fetch(`${API_BASE}${path}`, { ...rest, headers });
     requireActiveRequest(session, rest.signal);
-    if (session.tokens === tokens) {
-      const refresh = refreshAccessToken(session);
-      await (rest.signal ? waitForRefresh(refresh, rest.signal) : refresh);
+    if (res.status === 401 && canRefresh) {
+      if (session.tokens === tokens) {
+        const failure = session.refreshFailure;
+        if (failure && Date.now() < failure.retryAt) throw failure.error;
+        const refresh = refreshAccessToken(session, rest.signal);
+        await (rest.signal ? waitForRefresh(refresh, rest.signal) : refresh);
+        requireActiveRequest(session, rest.signal);
+      }
+      const retryTokens = session.tokens;
+      const retryHeaders = new Headers(headers);
+      retryHeaders.set("Authorization", `Bearer ${retryTokens.accessToken}`);
+      res = await fetch(`${API_BASE}${path}`, { ...rest, headers: retryHeaders });
       requireActiveRequest(session, rest.signal);
+      if (res.status === 401) {
+        if (session.tokens === retryTokens) rejectSession(session);
+        throw new ApiError(503, "Your session refreshed again. Please retry the request.");
+      }
     }
-    const newAccess = session.tokens !== tokens && session.tokens.accessToken;
-    if (newAccess) {
-      headers.set("Authorization", `Bearer ${newAccess}`);
-      res = await fetch(`${API_BASE}${path}`, { ...rest, headers });
-    } else if (!backgroundPoll) {
-      onUnauthorizedCallback?.();
-      throw new ApiError(401, "Session expired. Please sign in again.");
+
+    const body = await res.text();
+    requireActiveRequest(session, rest.signal);
+    let json: Record<string, unknown> = {};
+    if (body) {
+      try {
+        json = JSON.parse(body) as Record<string, unknown>;
+      } catch {
+        // non-json response
+      }
     }
-  }
-
-  const text = await res.text();
-  if (backgroundPoll) requireActiveRequest(session, rest.signal);
-  let json: Record<string, unknown> = {};
-  if (text) {
-    try {
-      json = JSON.parse(text) as Record<string, unknown>;
-    } catch {
-      // non-json response
+    if (!res.ok) {
+      const msg = typeof json?.error === "string" ? json.error : `Request failed (${res.status})`;
+      const pendingId = path === "/voice/upload" && res.status === 503 && json?.code === "VOICE_UPLOAD_PENDING" &&
+        typeof json.quoteId === "string" && /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(json.quoteId)
+        ? json.quoteId : undefined;
+      throw new ApiError(res.status, msg, pendingId);
     }
+    return json as T;
+  } catch (error) {
+    if (error !== session?.rejection) requireActiveRequest(session, rest.signal);
+    throw error;
   }
-
-  if (!res.ok) {
-    const msg = typeof json.error === "string" ? json.error : `Request failed (${res.status})`;
-    throw new ApiError(res.status, msg);
-  }
-
-  return json as T;
 }
 
 export function mapServerQuoteToLocal(
@@ -349,7 +447,7 @@ export const api = {
     const res = await apiFetch<{
       quote: Record<string, unknown>;
       lineItems?: Array<Record<string, unknown>>;
-    }>(`/quotes/${serverId}`, { signal, backgroundPoll: Boolean(signal) });
+    }>(`/quotes/${serverId}`, { signal });
     const mergedQuote =
       Array.isArray(res.lineItems) && !Array.isArray(res.quote.lineItems)
         ? { ...res.quote, lineItems: res.lineItems }
@@ -419,7 +517,7 @@ export const api = {
   async uploadVoice(
     blob: Blob,
     mime: string,
-    meta: { quoteServerId?: string | null; clientKey?: string },
+    meta: { quoteServerId?: string | null; clientKey?: string; previousJobId?: string | null },
     signal?: AbortSignal,
   ) {
     const ext = mime.includes("webm")
@@ -433,11 +531,11 @@ export const api = {
     form.append("audio", blob, `recording.${ext}`);
     if (meta.quoteServerId) form.append("quoteServerId", meta.quoteServerId);
     if (meta.clientKey) form.append("clientKey", meta.clientKey);
+    form.append("previousJobId", meta.previousJobId ?? "");
     return apiFetch<{ jobId: string; quoteId: string }>("/voice/upload", {
       method: "POST",
       body: form,
       signal,
-      backgroundPoll: Boolean(signal),
     });
   },
 
@@ -447,7 +545,7 @@ export const api = {
       draftId?: string;
       error?: string;
       failureStage?: "asr" | "mapping" | "timeout";
-    }>(`/voice/status/${jobId}`, { signal, backgroundPoll: true });
+    }>(`/voice/status/${jobId}`, { signal });
   },
 
   async getVoiceDraft(quoteId: string, signal?: AbortSignal) {
@@ -458,7 +556,7 @@ export const api = {
       exclusions: string | null;
       rooms: Array<{ id: string; name: string; privateNote: string | null }>;
       lineItems: Array<Record<string, unknown>>;
-    }>(`/voice/draft/${quoteId}`, { signal, backgroundPoll: true });
+    }>(`/voice/draft/${quoteId}`, { signal });
   },
 
   async listCatalog() {

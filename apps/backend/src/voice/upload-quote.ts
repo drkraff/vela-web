@@ -1,242 +1,176 @@
-/**
- * POST /voice/upload quote targeting.
- *
- * Mobile may send multipart `quoteServerId` (the server quote UUID from a
- * previous 202, or stamped from a 500 after enqueue). When that id is a
- * tenant-owned UUID, reuse the row instead of INSERT. Absent/blank still
- * creates — first upload of a voice-first local quote.
- *
- * FAIL-04 retry reuses the same row: reset to ai_processing, clear the old
- * voice_job_id so the poller does not latch onto a failed job, and clear
- * ai_failure_stage until the new worker run finishes.
- *
- * A sent, approved, declined, expired, or failed_send quote is not a voice
- * target. Re-uploading it returns 409 and leaves the row alone. Migration
- * 031 rejects the status change if the row freezes after the read.
- */
-
-import { quoteLifecycleConflict, QUOTE_STATUS_LOCKED_ERROR } from "../quotes/lifecycle-error.js";
+import { QUOTE_STATUS_LOCKED_ERROR } from "../quotes/lifecycle-error.js";
 import { isFrozenQuoteStatus } from "../quotes/statuses.js";
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-const RESET_OWNED_QUOTE_FOR_VOICE_SQL =
-  `UPDATE quotes SET status = 'ai_processing', ai_failure_stage = NULL, voice_job_id = NULL WHERE id = $1 AND contractor_id = $2`;
+const CLIENT_KEY_MAX_LENGTH = 64;
+const CLIENT_KEY_ERROR = `clientKey must be a string of at most ${CLIENT_KEY_MAX_LENGTH} characters`;
+const PENDING_JOB_PREFIX = "pending:";
 
 export type VoiceUploadQueryFn = (
   text: string,
   params?: unknown[],
 ) => Promise<{ rows: unknown[] }>;
 
-export type ParseQuoteServerIdResult =
-  | { ok: true; quoteServerId: string | null }
-  | { ok: false; error: string };
+export type VoiceUploadClaim = {
+  quoteId: string;
+  updatedAt: string;
+  previousJobId: string | null;
+  previousFailureStage: string | null;
+};
 
 export type ResolveVoiceUploadQuoteResult =
-  | {
-      ok: true;
-      quoteId: string;
-      created: boolean;
-      replayJobId?: string;
-      /** Previous pg-boss id cleared by this upload. The route cancels it. */
-      supersededJobId?: string;
-    }
-  | { ok: false; status: 404 | 400 | 409; error: string };
-
-function storedJobId(value: unknown): string {
-  return typeof value === "string" ? value.trim() : "";
-}
-
-const CLIENT_KEY_MAX_LENGTH = 64;
-const CLIENT_KEY_ERROR = `clientKey must be a string of at most ${CLIENT_KEY_MAX_LENGTH} characters`;
-
-/**
- * Multipart field `clientKey` (local quote id). Blank/omitted → insert without a key.
- */
-export function parseVoiceClientKey(raw: unknown): { ok: true; clientKey: string | null } | { ok: false; error: string } {
-  const value = firstStringField(raw);
-  if (value === undefined || value === null) {
-    return { ok: true, clientKey: null };
-  }
-  if (typeof value !== "string") {
-    return { ok: false, error: CLIENT_KEY_ERROR };
-  }
-  const trimmed = value.trim();
-  if (trimmed === "") {
-    return { ok: true, clientKey: null };
-  }
-  if (trimmed.length > CLIENT_KEY_MAX_LENGTH) {
-    return { ok: false, error: CLIENT_KEY_ERROR };
-  }
-  return { ok: true, clientKey: trimmed };
-}
-
-function isUniqueViolation(err: unknown): boolean {
-  return (
-    typeof err === "object"
-    && err !== null
-    && "code" in err
-    && (err as { code: unknown }).code === "23505"
-  );
-}
+  | { ok: true; quoteId: string; claim: VoiceUploadClaim }
+  | { ok: true; quoteId: string; replayJobId: string }
+  | { ok: false; status: 404 | 409; error: string }
+  | { ok: false; status: 503; error: string; code: "VOICE_UPLOAD_PENDING"; quoteId: string };
 
 type OwnedVoiceQuoteRow = {
   id: string;
-  status?: string;
-  voice_job_id?: string | null;
+  status: string;
+  client_key: string | null;
+  voice_job_id: string | null;
+  ai_failure_stage: string | null;
+  is_archived: boolean;
+  updated_at: string;
 };
 
-function voiceUploadLocked(status: unknown): { ok: false; status: 409; error: string } | null {
-  if (typeof status === "string" && isFrozenQuoteStatus(status)) {
-    return { ok: false, status: 409, error: QUOTE_STATUS_LOCKED_ERROR };
-  }
-  return null;
-}
-
-/**
- * Pull an owned quote back into the voice pipeline. A sent (or otherwise
- * frozen) quote is refused before the UPDATE. If the row freezes between
- * the read and the write, migration 031 rejects the statement and that
- * becomes the same 409.
- */
-async function resetOwnedQuoteForVoice(
-  runQuery: VoiceUploadQueryFn,
-  contractorId: string,
-  row: OwnedVoiceQuoteRow,
-): Promise<{ ok: false; status: 409; error: string } | null> {
-  const locked = voiceUploadLocked(row.status);
-  if (locked) return locked;
-  try {
-    await runQuery(RESET_OWNED_QUOTE_FOR_VOICE_SQL, [row.id, contractorId]);
-  } catch (err) {
-    const conflict = quoteLifecycleConflict(err);
-    if (conflict) return { ok: false, status: 409, error: conflict };
-    throw err;
-  }
-  return null;
-}
-
 function firstStringField(value: unknown): unknown {
-  if (Array.isArray(value)) {
-    return value[0];
-  }
-  return value;
+  return Array.isArray(value) ? value[0] : value;
 }
 
-/**
- * Multipart field `quoteServerId`. Blank/omitted → create. Non-UUID → 400.
- */
-export function parseQuoteServerId(raw: unknown): ParseQuoteServerIdResult {
+export function parseVoiceClientKey(raw: unknown): { ok: true; clientKey: string | null } | { ok: false; error: string } {
   const value = firstStringField(raw);
-  if (value === undefined || value === null) {
-    return { ok: true, quoteServerId: null };
-  }
-  if (typeof value !== "string") {
-    return { ok: false, error: "quoteServerId must be a UUID" };
-  }
+  if (value == null) return { ok: true, clientKey: null };
+  if (typeof value !== "string") return { ok: false, error: CLIENT_KEY_ERROR };
   const trimmed = value.trim();
-  if (trimmed === "") {
-    return { ok: true, quoteServerId: null };
-  }
-  if (!UUID_RE.test(trimmed)) {
-    return { ok: false, error: "quoteServerId must be a UUID" };
-  }
-  return { ok: true, quoteServerId: trimmed };
+  if (trimmed.length > CLIENT_KEY_MAX_LENGTH) return { ok: false, error: CLIENT_KEY_ERROR };
+  return { ok: true, clientKey: trimmed || null };
 }
 
-/**
- * Reuse a contractor-owned quote, or INSERT a new ai_processing row.
- */
+export function parseQuoteServerId(raw: unknown): { ok: true; quoteServerId: string | null } | { ok: false; error: string } {
+  const value = firstStringField(raw);
+  if (value == null) return { ok: true, quoteServerId: null };
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (trimmed === "" || UUID_RE.test(trimmed)) return { ok: true, quoteServerId: trimmed || null };
+  }
+  return { ok: false, error: "quoteServerId must be a UUID" };
+}
+
+export function parsePreviousVoiceJobId(raw: unknown): { ok: true; previousJobId?: string | null } | { ok: false; error: string } {
+  if (raw === undefined) return { ok: true };
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (trimmed === "" || UUID_RE.test(trimmed)) return { ok: true, previousJobId: trimmed.toLowerCase() || null };
+  }
+  return { ok: false, error: "previousJobId must be a UUID" };
+}
+
+export function isVoiceJobId(value: unknown): value is string {
+  return typeof value === "string" && UUID_RE.test(value);
+}
+
+function pendingPreviousJobId(value: string | null): string | null {
+  if (value?.startsWith(PENDING_JOB_PREFIX)) return value.slice(PENDING_JOB_PREFIX.length);
+  return null;
+}
+
+export function claimVoiceJobMarker(previousJobId: string | null): string | null {
+  return previousJobId === null ? null : `${PENDING_JOB_PREFIX}${previousJobId}`;
+}
+
+export function publicVoiceJobId(value: string | null, status: string): string | null {
+  const previous = pendingPreviousJobId(value);
+  if (previous === null) return value;
+  return status === "ai_failed" ? previous : null;
+}
+
+function pendingUpload(quoteId: string): ResolveVoiceUploadQuoteResult {
+  return { ok: false, status: 503, error: "Voice upload is still in progress", code: "VOICE_UPLOAD_PENDING", quoteId };
+}
+
+const READ_VOICE_QUOTE_COLUMNS =
+  "id, status, client_key, voice_job_id, ai_failure_stage, is_archived, updated_at::text AS updated_at";
+
 export async function resolveVoiceUploadQuote(
   runQuery: VoiceUploadQueryFn,
   contractorId: string,
   quoteServerId: string | null,
   clientKey: string | null = null,
+  retryOf?: string | null,
 ): Promise<ResolveVoiceUploadQuoteResult> {
-  if (quoteServerId === null) {
-    if (clientKey) {
-      const existing = await runQuery(
-        `SELECT id, status, voice_job_id FROM quotes WHERE contractor_id = $1 AND client_key = $2`,
-        [contractorId, clientKey],
-      );
-      const row = existing.rows[0] as OwnedVoiceQuoteRow | undefined;
-      if (row?.id) {
-        const locked = voiceUploadLocked(row.status);
-        if (locked) return locked;
-        const jobId = storedJobId(row.voice_job_id);
-        if (jobId !== "" && row.status !== "ai_failed") {
-          return { ok: true, quoteId: row.id, created: false, replayJobId: jobId };
-        }
-        const blocked = await resetOwnedQuoteForVoice(runQuery, contractorId, row);
-        if (blocked) return blocked;
-        return {
-          ok: true,
-          quoteId: row.id,
-          created: false,
-          ...(jobId !== "" ? { supersededJobId: jobId } : {}),
-        };
-      }
-    }
+  const previousJobId = retryOf ?? null;
+  const readQuote = async (): Promise<OwnedVoiceQuoteRow | undefined> => {
+    if (quoteServerId === null && clientKey === null) return undefined;
+    const result = await runQuery(
+      quoteServerId
+        ? `SELECT ${READ_VOICE_QUOTE_COLUMNS} FROM quotes WHERE id = $1 AND contractor_id = $2`
+        : `SELECT ${READ_VOICE_QUOTE_COLUMNS} FROM quotes WHERE contractor_id = $1 AND client_key = $2`,
+      quoteServerId ? [quoteServerId, contractorId] : [contractorId, clientKey],
+    );
+    return result.rows[0] as OwnedVoiceQuoteRow | undefined;
+  };
 
-    let insertedId: string | undefined;
-    try {
-      const inserted = await runQuery(
-        clientKey
-          ? `INSERT INTO quotes (contractor_id, status, total_cents, client_key) VALUES ($1, 'ai_processing', 0, $2)
-             ON CONFLICT (contractor_id, client_key) WHERE client_key IS NOT NULL
-             DO NOTHING
-             RETURNING id`
-          : `INSERT INTO quotes (contractor_id, status, total_cents) VALUES ($1, 'ai_processing', 0) RETURNING id`,
-        clientKey ? [contractorId, clientKey] : [contractorId],
-      );
-      insertedId = (inserted.rows[0] as { id: string } | undefined)?.id;
-    } catch (err) {
-      if (!clientKey || !isUniqueViolation(err)) {
-        throw err;
-      }
-    }
-    if (insertedId) {
-      return { ok: true, quoteId: insertedId, created: true };
-    }
-    if (!clientKey) {
-      throw new Error("INSERT quotes did not return id");
-    }
-    const raced = await runQuery(
-      `SELECT id, status, voice_job_id FROM quotes WHERE contractor_id = $1 AND client_key = $2`,
+  let row = await readQuote();
+  if (!row && quoteServerId === null && previousJobId === null) {
+    const inserted = await runQuery(
+      `INSERT INTO quotes (contractor_id, status, total_cents, client_key)
+       VALUES ($1, 'ai_processing', 0, $2)
+       ON CONFLICT (contractor_id, client_key) WHERE client_key IS NOT NULL DO NOTHING
+       RETURNING id, updated_at::text AS updated_at`,
       [contractorId, clientKey],
     );
-    const racedRow = raced.rows[0] as OwnedVoiceQuoteRow | undefined;
-    if (!racedRow?.id) {
-      throw new Error("quote client_key conflict did not return the existing row");
+    const created = inserted.rows[0] as Pick<OwnedVoiceQuoteRow, "id" | "updated_at"> | undefined;
+    if (created) {
+      return {
+        ok: true,
+        quoteId: created.id,
+        claim: { quoteId: created.id, updatedAt: created.updated_at, previousJobId: null, previousFailureStage: null },
+      };
     }
-    const racedLocked = voiceUploadLocked(racedRow.status);
-    if (racedLocked) return racedLocked;
-    const racedJob = storedJobId(racedRow.voice_job_id);
-    if (racedJob !== "" && racedRow.status !== "ai_failed") {
-      return { ok: true, quoteId: racedRow.id, created: false, replayJobId: racedJob };
-    }
-    return { ok: true, quoteId: racedRow.id, created: false };
+    row = await readQuote();
   }
 
-  const existing = await runQuery(
-    `SELECT id, status, voice_job_id FROM quotes WHERE id = $1 AND contractor_id = $2`,
-    [quoteServerId, contractorId],
-  );
-  const row = existing.rows[0] as OwnedVoiceQuoteRow | undefined;
-  if (!row) {
-    return { ok: false, status: 404, error: "Quote not found" };
+  let attemptedClaim = false;
+  while (row) {
+    if (clientKey && row.client_key && row.client_key !== clientKey) {
+      return { ok: false, status: 409, error: "Quote does not match clientKey" };
+    }
+    if (isFrozenQuoteStatus(row.status)) {
+      return { ok: false, status: 409, error: QUOTE_STATUS_LOCKED_ERROR };
+    }
+    if (row.is_archived) return { ok: false, status: 409, error: "Quote is archived" };
+
+    const jobId = publicVoiceJobId(row.voice_job_id, row.status);
+    if (row.status === "ai_processing" && jobId === null) return pendingUpload(row.id);
+    if (row.status === "ai_failed" && jobId && quoteServerId && retryOf === undefined) {
+      return { ok: false, status: 409, error: "Update Vela, then retry this recording in Settings." };
+    }
+    if (jobId !== null && (row.status !== "ai_failed" || jobId !== previousJobId)) {
+      return { ok: true, quoteId: row.id, replayJobId: jobId };
+    }
+    if (attemptedClaim || row.status !== "ai_failed" || jobId !== previousJobId) {
+      return { ok: false, status: 409, error: "Quote changed before voice upload" };
+    }
+    attemptedClaim = true;
+
+    const result = await runQuery(
+      `UPDATE quotes SET status = 'ai_processing', voice_job_id = $5, ai_failure_stage = NULL
+       WHERE id = $1 AND contractor_id = $2 AND status = 'ai_failed' AND NOT is_archived
+         AND updated_at = $3::timestamptz AND voice_job_id IS NOT DISTINCT FROM $4::varchar
+       RETURNING updated_at::text AS updated_at`,
+      [row.id, contractorId, row.updated_at, row.voice_job_id, claimVoiceJobMarker(previousJobId)],
+    );
+    const claimed = result.rows[0] as { updated_at: string } | undefined;
+    if (claimed) {
+      return {
+        ok: true,
+        quoteId: row.id,
+        claim: { quoteId: row.id, updatedAt: claimed.updated_at, previousJobId, previousFailureStage: row.ai_failure_stage },
+      };
+    }
+    row = await readQuote();
   }
-
-  const blocked = await resetOwnedQuoteForVoice(runQuery, contractorId, row);
-  if (blocked) return blocked;
-
-  const previousJobId = storedJobId(row.voice_job_id);
-
-  return {
-    ok: true,
-    quoteId: quoteServerId,
-    created: false,
-    ...(previousJobId !== "" ? { supersededJobId: previousJobId } : {}),
-  };
+  return { ok: false, status: 404, error: "Quote not found" };
 }

@@ -10,6 +10,7 @@ vi.mock("../db/vela-db", () => {
   const empty = { toArray: async () => [], clear: async () => {}, bulkPut: async () => {} };
   return {
     velaDb: {
+      kv: { get: async () => ({ value: JSON.stringify(buildDemoSeedData().contractor) }) },
       transaction: async (_mode: string, _table: unknown, run: () => unknown) => run(),
       quotes: {
         toArray: async () => [saved],
@@ -54,7 +55,7 @@ beforeEach(() => {
   saved = { ...draft, serverId: "server", approvalUrl: cached,
     rooms: [], customerPhone: null, totalCents: 90000,
     lineItems: [{ ...draft.lineItems[0], quantity: 1, unitPriceCents: 90000, roomId: null }] };
-  useVelaStore.setState({ demoMode: false, quotes: [saved], contractor: buildDemoSeedData().contractor });
+  useVelaStore.setState({ authenticated: true, demoMode: false, quotes: [saved], contractor: buildDemoSeedData().contractor });
   saved.customerQuote = toCustomerQuotePayload(saved, store().contractor);
   vi.spyOn(api, "updateQuote").mockImplementation(async () => ({ quote: { ...saved, id: "server" } }));
   vi.spyOn(api, "sendQuote").mockImplementation(async (_id, body) => issued(body.reviewed));

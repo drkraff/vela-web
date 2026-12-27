@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { mergeVoiceQuote, recoverListedUpload, syncVoiceUpload } from "./voice-sync";
 import {
   api,
   ApiError,
@@ -385,6 +386,7 @@ interface VelaState {
   register: (identifier: string, password: string, displayName?: string) => Promise<void>;
   enterDemoMode: () => Promise<void>;
   logout: () => Promise<void>;
+  beginVoiceCapture: () => () => void;
   saveContractorProfile: (patch: {
     trade: string;
     hourlyRateCents: number;
@@ -519,42 +521,120 @@ function toPutBody(quote: Quote) {
 export const useVelaStore = create<VelaState>((set, get) => {
   let voiceSession = new AbortController();
   let snapshot = 0;
+  let captureOwner: string | undefined;
+  let lockAfterCapture = false;
 
-  function currentVoiceSession() {
+  function lockSession() {
+    voiceSession.abort();
+    voiceSession = new AbortController();
+    snapshot++;
+    lockAfterCapture = false;
+    set({
+      authenticated: false, demoMode: false, contractor: null,
+      quotes: [], catalog: [], rateCard: [], syncQueue: [],
+    });
+  }
+
+  function pauseSession() {
+    if (captureOwner && captureOwner === get().contractor?.id && !get().demoMode) {
+      lockAfterCapture = true;
+      voiceSession.abort();
+    } else {
+      lockSession();
+    }
+  }
+
+  function expireSession() {
+    if (get().demoMode || !get().authenticated) return;
+    clearStoredTokens();
+    pauseSession();
+  }
+
+  async function storedProfile() {
+    const row = await velaDb.kv.get(PROFILE_KEY);
+    return row ? JSON.parse(row.value) as ContractorProfile : null;
+  }
+
+  async function guardAccountChange(nextId?: string) {
+    const profile = await storedProfile();
+    if ((await velaDb.kv.get(DEMO_KEY))?.value === "1") return null;
+    if (nextId && nextId === profile?.id) return profile;
+    if (await velaDb.syncQueue.count() || await velaDb.recordings.count() ||
+        await velaDb.quotes.filter(q => Boolean(q.localDirty)).first()) {
+      throw new Error("Sign in to the original account to recover work saved on this device.");
+    }
+    return null;
+  }
+
+  function currentVoiceSession(demo = false) {
     const session = voiceSession;
     const owner = get().contractor?.id;
-    return () => !session.signal.aborted && get().authenticated && !get().demoMode &&
+    return () => !session.signal.aborted && get().authenticated && get().demoMode === demo &&
       Boolean(owner) && owner === get().contractor?.id;
   }
 
   async function voiceOwnerMatches() {
-    const profile = await velaDb.kv.get(PROFILE_KEY);
-    return !!profile && JSON.parse(profile.value)?.id === get().contractor?.id;
+    const [profile, demo] = await Promise.all([storedProfile(), velaDb.kv.get(DEMO_KEY)]);
+    return !!profile && profile.id === get().contractor?.id && (demo?.value === "1") === get().demoMode;
   }
 
-  async function reloadFromDb(voice?: () => boolean) {
+  function sameCredentials(before: ReturnType<typeof getStoredTokens>) {
+    const now = getStoredTokens();
+    return now.accessToken === before.accessToken && now.refreshToken === before.refreshToken;
+  }
+
+  async function readCache() {
+    const [quotes, catalog, rateCard, syncQueue] = await Promise.all([
+      velaDb.quotes.orderBy("createdAt").reverse().toArray(),
+      velaDb.catalog.toArray(),
+      velaDb.rateCard.toArray(),
+      velaDb.syncQueue.toArray(),
+    ]);
+    return { quotes, catalog, rateCard, syncQueue };
+  }
+
+  async function reloadFromDb(current = currentVoiceSession(get().demoMode)) {
     const version = ++snapshot;
-    async function read() {
-      if (voice && !await voiceOwnerMatches()) return;
-      const [quotes, catalog, rateCard, syncQueue] = await Promise.all([
-        velaDb.quotes.orderBy("createdAt").reverse().toArray(),
-        velaDb.catalog.toArray(),
-        velaDb.rateCard.toArray(),
-        velaDb.syncQueue.toArray(),
-      ]);
-      return { quotes, catalog, rateCard, syncQueue };
-    }
-    const data = voice ? await velaDb.transaction("r", velaDb.tables, read) : await read();
-    if (data && version === snapshot && (!voice || voice())) set(data);
+    const data = await velaDb.transaction("r", velaDb.tables, async () => {
+      if (await voiceOwnerMatches() && current()) return readCache();
+    });
+    if (data && version === snapshot && current()) set(data);
   }
 
-  async function persistProfile(profile: ContractorProfile | null) {
-    if (profile) {
-      await velaDb.kv.put({ key: PROFILE_KEY, value: JSON.stringify(profile) });
-    } else {
-      await velaDb.kv.delete(PROFILE_KEY);
+  function writeProfile(profile: ContractorProfile) {
+    return velaDb.kv.put({ key: PROFILE_KEY, value: JSON.stringify(profile) });
+  }
+
+  async function persistProfile(profile: ContractorProfile, current: () => boolean, pending?: unknown) {
+    const saved = await velaDb.transaction("rw", [velaDb.kv, velaDb.syncQueue], async () => {
+      if (!await voiceOwnerMatches() || !current() || get().contractor?.id !== profile.id) return false;
+      await writeProfile(profile);
+      if (pending) await queueChange("profile_update", profile.id, pending);
+      return true;
+    });
+    if (saved && current()) {
+      set({ contractor: profile });
+      if (pending) await reloadFromDb(current);
     }
-    set({ contractor: profile });
+  }
+
+  async function openAccount(
+    profile: ContractorProfile,
+    tokens: { accessToken: string; refreshToken: string },
+  ) {
+    const saved = await velaDb.transaction("rw", velaDb.tables, async () => {
+      const cached = await guardAccountChange(profile.id);
+      if (!cached) await clearAllLocalData();
+      const pending = cached && await velaDb.syncQueue.where("entityType").equals("profile_update").first();
+      const selected = cached && pending ? cached : profile;
+      await writeProfile(selected);
+      if (cached) await recoverRecordings(cached.id);
+      return selected;
+    });
+    lockSession();
+    setStoredTokens(tokens.accessToken, tokens.refreshToken);
+    set({ authenticated: true, demoMode: false, contractor: saved });
+    await reloadFromDb(currentVoiceSession());
   }
 
   async function enqueueSync(
@@ -563,6 +643,13 @@ export const useVelaStore = create<VelaState>((set, get) => {
     payload: unknown,
   ) {
     if (get().demoMode) return;
+    await queueChange(entityType, entityLocalId, payload);
+    await reloadFromDb();
+  }
+
+  async function queueChange(
+    entityType: SyncQueueItem["entityType"], entityLocalId: string, payload: unknown,
+  ) {
     // Coalesce pending updates for the same entity
     if (entityType === "quote_update" || entityType === "profile_update") {
       const existing = await velaDb.syncQueue
@@ -574,12 +661,10 @@ export const useVelaStore = create<VelaState>((set, get) => {
           payloadJson: JSON.stringify(payload),
           nextRetryAt: Date.now(),
         });
-        await reloadFromDb();
         return;
       }
     }
     await addSyncItem(entityType, entityLocalId, payload);
-    await reloadFromDb();
   }
 
   function addSyncItem(entityType: SyncQueueItem["entityType"], entityLocalId: string, payload: unknown) {
@@ -593,6 +678,26 @@ export const useVelaStore = create<VelaState>((set, get) => {
       lastError: null,
       createdAt: Date.now(),
     });
+  }
+
+  async function recoverRecordings(owner: string) {
+    await velaDb.transaction("rw", [velaDb.kv, velaDb.quotes, velaDb.recordings, velaDb.syncQueue], async () => {
+      if ((await storedProfile())?.id !== owner || (await velaDb.kv.get(DEMO_KEY))?.value === "1") return;
+      const processing = await velaDb.quotes.where("status").equals("ai_processing").toArray();
+      for (const quote of processing) {
+        if (quote.serverId || quote.voiceJobId || !await velaDb.recordings.get(quote.localId)) continue;
+        const pending = await velaDb.syncQueue.where({ entityLocalId: quote.localId }).toArray();
+        if (pending.some(item => ["voice_upload", "quote_update", "quote_delete"].includes(item.entityType))) continue;
+        await addSyncItem("voice_upload", quote.localId, {});
+      }
+    });
+  }
+
+  async function syncThenRefresh() {
+    const isCurrent = currentVoiceSession();
+    if (syncSingleFlight) await syncSingleFlight;
+    if (isCurrent()) await get().processSyncQueue();
+    if (isCurrent()) await get().hydrateFromServer();
   }
 
   return {
@@ -610,10 +715,16 @@ export const useVelaStore = create<VelaState>((set, get) => {
 
     setToast: (msg) => set({ toast: msg }),
 
+    beginVoiceCapture: () => {
+      captureOwner = get().contractor?.id;
+      return () => {
+        captureOwner = undefined;
+        if (lockAfterCapture) lockSession();
+      };
+    },
+
     boot: async () => {
-      registerUnauthorizedHandler(() => {
-        void get().logout();
-      });
+      registerUnauthorizedHandler(expireSession);
 
       if (typeof window !== "undefined" && !networkListenersBound) {
         networkListenersBound = true;
@@ -624,31 +735,31 @@ export const useVelaStore = create<VelaState>((set, get) => {
         window.addEventListener("offline", () => {
           set({ isOnline: false });
         });
+        window.addEventListener("storage", (event) => {
+          if (!get().authenticated || (event.key && !event.key.startsWith("vela_"))) return;
+          const session = voiceSession;
+          if (!get().demoMode && !getStoredTokens().accessToken) pauseSession();
+          void voiceOwnerMatches().then(matches => { if (!matches && voiceSession === session) lockSession(); });
+        });
       }
 
-      const [profileRow, demoRow] = await Promise.all([
-        velaDb.kv.get(PROFILE_KEY),
-        velaDb.kv.get(DEMO_KEY),
-      ]);
-      const { accessToken, refreshToken } = getStoredTokens();
-      const demoMode = demoRow?.value === "1";
-      const profile = profileRow
-        ? (JSON.parse(profileRow.value) as ContractorProfile)
-        : null;
-
-      await reloadFromDb();
-
-      const authenticated = Boolean(demoMode || (accessToken && refreshToken && profile));
-      set({
-        booted: true,
-        authenticated,
-        demoMode,
-        contractor: profile,
+      const session = voiceSession;
+      const tokens = getStoredTokens();
+      const saved = await velaDb.transaction("rw", velaDb.tables, async () => {
+        const [contractor, demo] = await Promise.all([storedProfile(), velaDb.kv.get(DEMO_KEY)]);
+        const demoMode = demo?.value === "1";
+        if (!contractor || (!demoMode && (!tokens.accessToken || !tokens.refreshToken))) return;
+        if (!demoMode) await recoverRecordings(contractor.id);
+        return { contractor, demoMode, ...await readCache() };
       });
-
-      if (authenticated && !demoMode && navigator.onLine) {
-        void get().processSyncQueue().then(() => get().hydrateFromServer());
+      if (session !== voiceSession) return;
+      if (!saved || !sameCredentials(tokens)) {
+        lockSession();
+        set({ booted: true });
+        return;
       }
+      set({ ...saved, authenticated: true, booted: true });
+      if (!saved.demoMode && navigator.onLine) void syncThenRefresh();
     },
 
     login: async (identifier, password) => {
@@ -657,8 +768,6 @@ export const useVelaStore = create<VelaState>((set, get) => {
       const res = await api.login(
         isEmail ? { email: trimmed, password } : { phone: trimmed, password },
       );
-      await clearAllLocalData();
-      setStoredTokens(res.accessToken, res.refreshToken);
       const profile: ContractorProfile = {
         ...res.contractor,
         currencyCode: res.contractor.currencyCode || "USD",
@@ -666,12 +775,12 @@ export const useVelaStore = create<VelaState>((set, get) => {
         vatPercent: res.contractor.vatPercent ?? 0,
         onboardingCompleted: Boolean(res.contractor.trade),
       };
-      await persistProfile(profile);
-      set({ authenticated: true, demoMode: false });
-      await get().hydrateFromServer();
+      await openAccount(profile, res);
+      if (navigator.onLine) await syncThenRefresh();
     },
 
     register: async (identifier, password, displayName) => {
+      await guardAccountChange();
       const trimmed = identifier.trim();
       const isEmail = trimmed.includes("@");
       const res = await api.register({
@@ -679,8 +788,6 @@ export const useVelaStore = create<VelaState>((set, get) => {
         password,
         displayName: displayName?.trim() || undefined,
       });
-      await clearAllLocalData();
-      setStoredTokens(res.accessToken, res.refreshToken);
       const profile: ContractorProfile = {
         ...res.contractor,
         currencyCode: res.contractor.currencyCode || "USD",
@@ -688,54 +795,52 @@ export const useVelaStore = create<VelaState>((set, get) => {
         vatPercent: res.contractor.vatPercent ?? 0,
         onboardingCompleted: false,
       };
-      await persistProfile(profile);
-      set({ authenticated: true, demoMode: false });
+      await openAccount(profile, res);
     },
 
     enterDemoMode: async () => {
-      await clearAllLocalData();
-      clearStoredTokens();
       const seed = buildDemoSeedData();
-      await velaDb.kv.put({ key: DEMO_KEY, value: "1" });
-      await persistProfile(seed.contractor);
-      await velaDb.quotes.bulkPut(seed.quotes);
-      await velaDb.catalog.bulkPut(seed.catalog);
-      await velaDb.rateCard.bulkPut(seed.rateCard);
-      await reloadFromDb();
-      set({ authenticated: true, demoMode: true });
+      await velaDb.transaction("rw", velaDb.tables, async () => {
+        await guardAccountChange();
+        await clearAllLocalData();
+        await velaDb.kv.put({ key: DEMO_KEY, value: "1" });
+        await writeProfile(seed.contractor);
+        await velaDb.quotes.bulkPut(seed.quotes);
+        await velaDb.catalog.bulkPut(seed.catalog);
+        await velaDb.rateCard.bulkPut(seed.rateCard);
+      });
+      lockSession();
+      clearStoredTokens();
+      set({ authenticated: true, demoMode: true, contractor: seed.contractor });
+      await reloadFromDb(currentVoiceSession(true));
     },
 
     logout: async () => {
-      voiceSession.abort();
-      const { refreshToken } = getStoredTokens();
-      if (!get().demoMode) {
-        await api.logout(refreshToken);
-      }
-      clearStoredTokens();
-      await clearAllLocalData();
-      snapshot++;
-      voiceSession = new AbortController();
-      set({
-        authenticated: false,
-        demoMode: false,
-        contractor: null,
-        quotes: [],
-        catalog: [],
-        rateCard: [],
-        syncQueue: [],
+      const session = voiceSession;
+      const tokens = getStoredTokens();
+      const current = () => session === voiceSession && sameCredentials(tokens);
+      session.abort();
+      if (!get().demoMode && await voiceOwnerMatches() && current()) await api.logout(tokens.refreshToken);
+      const cleared = await velaDb.transaction("rw", velaDb.tables, async () => {
+        if (!await voiceOwnerMatches() || !current()) return false;
+        await clearAllLocalData();
+        return true;
       });
+      if (cleared && current()) clearStoredTokens();
+      if (session === voiceSession) lockSession();
     },
 
     saveContractorProfile: async (patch) => {
       const current = get().contractor;
       if (!current) return;
+      const isCurrent = currentVoiceSession(get().demoMode);
       const next: ContractorProfile = {
         ...current,
         ...patch,
         onboardingCompleted: true,
       };
       if (get().demoMode) {
-        await persistProfile(next);
+        await persistProfile(next, isCurrent);
         return;
       }
       const body = {
@@ -748,24 +853,31 @@ export const useVelaStore = create<VelaState>((set, get) => {
         vatPercent: patch.vatPercent ?? current.vatPercent,
       };
       if (typeof navigator !== "undefined" && !navigator.onLine) {
-        await persistProfile(next);
-        await enqueueSync("profile_update", current.id, body);
+        await persistProfile(next, isCurrent, body);
         return;
       }
       try {
         const res = await api.saveProfile(body);
-        await persistProfile({ ...next, ...res.contractor, onboardingCompleted: true });
+        await persistProfile({ ...next, ...res.contractor, onboardingCompleted: true }, isCurrent);
       } catch (err) {
+        if (!isCurrent() || (err instanceof Error && err.name === "AbortError")) return;
         if (err instanceof ApiError && err.status >= 400 && err.status < 500) {
           throw err;
         }
-        await persistProfile(next);
-        await enqueueSync("profile_update", current.id, body);
+        await persistProfile(next, isCurrent, body);
       }
     },
 
     seedCatalog: async (trade) => {
-      if (get().demoMode) return;
+      const isCurrent = currentVoiceSession();
+      if (!isCurrent()) return;
+
+      const saveItems = async (save: () => Promise<unknown>) => {
+        await velaDb.transaction("rw", [velaDb.kv, velaDb.catalog, velaDb.syncQueue], async () => {
+          if (await voiceOwnerMatches() && isCurrent()) await save();
+        });
+        if (isCurrent()) await reloadFromDb(isCurrent);
+      };
 
       const seedOfflineFallback = async () => {
         const starter = getStarterCatalogForTrade(trade);
@@ -801,13 +913,12 @@ export const useVelaStore = create<VelaState>((set, get) => {
         if (toAdd.length === 0) return;
         await velaDb.catalog.bulkPut(toAdd);
         for (const item of toAdd) {
-          await enqueueSync("catalog_upsert", item.id, {});
+          await addSyncItem("catalog_upsert", item.id, {});
         }
-        await reloadFromDb();
       };
 
       if (typeof navigator !== "undefined" && !navigator.onLine) {
-        await seedOfflineFallback();
+        await saveItems(seedOfflineFallback);
         return;
       }
 
@@ -824,19 +935,20 @@ export const useVelaStore = create<VelaState>((set, get) => {
             isArchived: Boolean(item.isArchived),
             updatedAt: item.updatedAt ?? new Date().toISOString(),
           }));
-          await velaDb.catalog.bulkPut(mapped);
-          await reloadFromDb();
+          await saveItems(() => velaDb.catalog.bulkPut(mapped));
         }
       } catch (err) {
+        if (!isCurrent() || (err instanceof Error && err.name === "AbortError")) return;
         if (err instanceof ApiError && err.status >= 400 && err.status < 500) {
           throw err;
         }
-        await seedOfflineFallback();
+        await saveItems(seedOfflineFallback);
       }
     },
 
     hydrateFromServer: async () => {
-      if (get().demoMode || !navigator.onLine) return;
+      const isCurrent = currentVoiceSession();
+      if (!isCurrent() || !navigator.onLine || !await voiceOwnerMatches()) return;
       try {
         const [activeRes, archivedRes, catRes, rateRes] = await Promise.all([
           api.listQuotes(false),
@@ -844,79 +956,81 @@ export const useVelaStore = create<VelaState>((set, get) => {
           api.listCatalog(),
           api.listRateCard(),
         ]);
-
-        const existingQuotes = await velaDb.quotes.toArray();
-        const byServerId = new Map(
-          existingQuotes.filter((q) => q.serverId).map((q) => [q.serverId!, q]),
-        );
-        const pendingDeleteServerIds = new Set(
-          (await velaDb.syncQueue.where("entityType").equals("quote_delete").toArray())
-            .map((item) => {
-              try {
-                const parsed = JSON.parse(item.payloadJson) as { serverId?: unknown };
-                return typeof parsed.serverId === "string" ? parsed.serverId : null;
-              } catch {
-                return null;
-              }
-            })
-            .filter((id): id is string => id !== null),
-        );
-
-        const allServerQuotes = [...activeRes.quotes, ...archivedRes.quotes];
-        for (const raw of allServerQuotes) {
-          const sid = String(raw.id);
-          if (pendingDeleteServerIds.has(sid)) {
-            continue;
-          }
-          await velaDb.transaction("rw", velaDb.quotes, async () => {
-            const local = await velaDb.quotes.get(byServerId.get(sid)?.localId ?? sid);
-            const mapped = mapServerQuoteToLocal(raw, local);
+        if (!isCurrent()) return;
+        await velaDb.transaction("rw", velaDb.tables, async () => {
+          if (!await voiceOwnerMatches() || !isCurrent()) return;
+          const existing = await velaDb.quotes.toArray();
+          const byServerId = new Map(existing.filter(q => q.serverId).map(q => [q.serverId!, q]));
+          const unbound = new Map(existing.filter(q => !q.serverId && q.status === "ai_processing")
+            .map(q => [q.clientKey, q]));
+          const deletions = await velaDb.syncQueue.where("entityType").equals("quote_delete").toArray();
+          const deleted = new Set(deletions.flatMap(item => {
+            try { return [JSON.parse(item.payloadJson).serverId]; } catch { return []; }
+          }));
+          for (const raw of [...activeRes.quotes, ...archivedRes.quotes]) {
+            const sid = String(raw.id);
+            if (!raw.id || deleted.has(sid)) continue;
+            const local = byServerId.get(sid);
+            const recording = typeof raw.clientKey === "string" ? unbound.get(raw.clientKey) : undefined;
+            if (!local && recording) {
+              await recoverListedUpload(raw, recording);
+              continue;
+            }
+            if (!local && unbound.size && !raw.clientKey && (raw.voiceJobId || raw.status === "ai_processing")) continue;
+            const mapped = mapServerQuoteToLocal(raw, local ?? recording);
+            if (local?.status === "ai_processing" && !isFrozenStatus(mapped.status)) {
+              if (local.voiceJobId && local.voiceJobId === mapped.voiceJobId) await recoverListedUpload(raw, local);
+              continue;
+            }
             if (local?.localDirty && !isFrozenStatus(mapped.status)) {
               if (local.serverRevision && mapped.serverRevision && local.serverRevision !== mapped.serverRevision) {
                 await velaDb.quotes.update(local.localId, { needsReviewConflict: true });
               }
-              return;
+              continue;
             }
-            if (local && isFrozenStatus(local.status) && !isFrozenStatus(mapped.status)) return;
+            if (local && isFrozenStatus(local.status) && !isFrozenStatus(mapped.status)) continue;
+            if (local?.status === "ai_processing" && isFrozenStatus(mapped.status)) {
+              await velaDb.syncQueue.where({ entityLocalId: local.localId })
+                .filter(item => item.entityType === "voice_upload").delete();
+              await velaDb.recordings.delete(local.localId);
+            }
             await velaDb.quotes.put(mapped);
-          });
-        }
-
-        const catItems: CatalogItem[] = catRes.items.map((raw) => ({
-          id: String(raw.id),
-          serverId: String(raw.id),
-          name: String(raw.name ?? ""),
-          unit: String(raw.unit ?? "each"),
-          unitPriceCents: Number(raw.unitPriceCents ?? 0),
-          category: String(raw.tradeCategory ?? "general"),
-          isArchived: Boolean(raw.isArchived),
-          updatedAt: String(raw.updatedAt ?? new Date().toISOString()),
-        }));
-        await velaDb.catalog.clear();
-        await velaDb.catalog.bulkPut(catItems);
-
-        await velaDb.rateCard.clear();
-        await velaDb.rateCard.bulkPut(rateRes.entries ?? []);
-        await reloadFromDb();
+          }
+          const catItems: CatalogItem[] = catRes.items.map((raw) => ({
+            id: String(raw.id),
+            serverId: String(raw.id),
+            name: String(raw.name ?? ""),
+            unit: String(raw.unit ?? "each"),
+            unitPriceCents: Number(raw.unitPriceCents ?? 0),
+            category: String(raw.tradeCategory ?? "general"),
+            isArchived: Boolean(raw.isArchived),
+            updatedAt: String(raw.updatedAt ?? new Date().toISOString()),
+          }));
+          await velaDb.catalog.clear();
+          await velaDb.catalog.bulkPut(catItems);
+          await velaDb.rateCard.clear();
+          await velaDb.rateCard.bulkPut(rateRes.entries ?? []);
+        });
+        if (isCurrent()) await reloadFromDb(isCurrent);
       } catch {
         // Keep cached IndexedDB data visible when offline or backend cold-starting
       }
     },
 
     processSyncQueue: async (scope) => {
-      if (get().demoMode || !navigator.onLine) return;
       const isCurrent = currentVoiceSession();
+      if (!isCurrent() || !navigator.onLine) return;
       if (syncingVoiceOnly && !scope) {
         await syncSingleFlight;
         if (!isCurrent()) return;
       }
-      if (scope === "voice" && (!await voiceOwnerMatches() || !isCurrent())) return;
       if (syncSingleFlight) return syncSingleFlight;
       let resyncNeeded = false;
       syncingVoiceOnly = scope === "voice";
       syncSingleFlight = (async () => {
         set({ syncing: true });
         try {
+          if (!await voiceOwnerMatches() || !isCurrent()) return;
           const now = Date.now();
           const pending = await velaDb.syncQueue
             .where("status")
@@ -925,6 +1039,7 @@ export const useVelaStore = create<VelaState>((set, get) => {
             .sortBy("createdAt");
 
           for (const item of pending) {
+            if (!isCurrent() || !await voiceOwnerMatches()) return;
             if (!item.id) continue;
             try {
               const payload = JSON.parse(item.payloadJson) as Record<string, unknown>;
@@ -941,12 +1056,12 @@ export const useVelaStore = create<VelaState>((set, get) => {
                     typeof payload.vatPercent === "number" ? payload.vatPercent : undefined,
                 });
                 const current = get().contractor;
-                if (current) {
+              if (current && isCurrent()) {
                   await persistProfile({
                     ...current,
                     ...res.contractor,
                     onboardingCompleted: true,
-                  });
+                }, isCurrent);
                 }
                 await velaDb.syncQueue.delete(item.id);
               } else if (item.entityType === "quote_create") {
@@ -1021,48 +1136,8 @@ export const useVelaStore = create<VelaState>((set, get) => {
                 }
                 await velaDb.syncQueue.delete(item.id);
               } else if (item.entityType === "voice_upload") {
-                const quote = await velaDb.quotes.get(item.entityLocalId);
-                const rec = await velaDb.recordings.get(item.entityLocalId);
-                if (!await voiceOwnerMatches() || !isCurrent()) return;
-                if (!quote || !rec || quote.status !== "ai_processing") {
-                  await velaDb.syncQueue.delete(item.id);
-                  continue;
-                }
-                let accepted: { quoteId: string; jobId: string } | undefined;
-                if (quote.serverId && (payload.attempted || item.attempts > 0)) {
-                  const { quote: remote } = await api.getQuote(quote.serverId, voiceSession.signal);
-                  if (remote.id !== quote.serverId || isFrozenStatus(remote.status as Quote["status"])) {
-                    throw new ApiError(409, "Quote changed. Review before retrying.");
-                  }
-                  if (typeof remote.voiceJobId === "string" &&
-                      (remote.voiceJobId !== payload.previousJobId || remote.status !== "ai_failed")) {
-                    accepted = { quoteId: quote.serverId, jobId: remote.voiceJobId };
-                  } else if (remote.status !== "ai_failed") {
-                    throw new Error("Waiting for the upload to finish.");
-                  }
-                }
-                if (quote.serverId && !payload.attempted) {
-                  await velaDb.syncQueue.update(item.id, {
-                    payloadJson: JSON.stringify({ ...payload, attempted: true }),
-                  });
-                }
-                if (!await voiceOwnerMatches() || !isCurrent()) return;
-                if (!await velaDb.syncQueue.get(item.id)) continue;
-                const uploaded = accepted ?? await api.uploadVoice(rec.blob, rec.mime, {
-                  quoteServerId: quote.serverId,
-                  clientKey: quote.clientKey,
-                }, voiceSession.signal);
-                await velaDb.transaction("rw", [velaDb.quotes, velaDb.syncQueue, velaDb.kv], async () => {
-                  const latest = await velaDb.quotes.get(quote.localId);
-                  if (!await voiceOwnerMatches() || !await velaDb.syncQueue.get(item.id!) || !isCurrent()) return;
-                  if (latest?.status === "ai_processing" && latest.voiceJobId === quote.voiceJobId) {
-                    await velaDb.quotes.update(quote.localId, {
-                      serverId: uploaded.quoteId,
-                      voiceJobId: uploaded.jobId,
-                      updatedAt: new Date().toISOString(),
-                    });
-                  }
-                  await velaDb.syncQueue.delete(item.id!);
+                await syncVoiceUpload(item, {
+                  signal: voiceSession.signal, current: isCurrent, ownerMatches: voiceOwnerMatches,
                 });
               } else if (item.entityType === "photo_upload") {
                 const quote = await velaDb.quotes.get(item.entityLocalId);
@@ -1120,7 +1195,7 @@ export const useVelaStore = create<VelaState>((set, get) => {
                 await velaDb.syncQueue.delete(item.id);
               }
             } catch (err) {
-              if (item.entityType === "voice_upload" && (!await voiceOwnerMatches() || !isCurrent())) return;
+              if (!await voiceOwnerMatches() || !isCurrent()) return;
               if (item.entityType === "voice_upload" && invalidRecording(err)) {
                 await velaDb.transaction("rw", [velaDb.quotes, velaDb.syncQueue, velaDb.kv], async () => {
                   if (!await voiceOwnerMatches() || !await velaDb.syncQueue.get(item.id!) || !isCurrent()) return;
@@ -1151,12 +1226,12 @@ export const useVelaStore = create<VelaState>((set, get) => {
               }
             }
           }
-          await reloadFromDb(scope ? isCurrent : undefined);
+          if (isCurrent()) await reloadFromDb(isCurrent).catch(() => reloadFromDb(isCurrent));
         } finally {
           syncingVoiceOnly = false;
           syncSingleFlight = null;
           set({ syncing: false });
-          if (resyncNeeded && navigator.onLine) {
+          if (isCurrent() && resyncNeeded && navigator.onLine) {
             void get().processSyncQueue();
           }
         }
@@ -1395,7 +1470,8 @@ export const useVelaStore = create<VelaState>((set, get) => {
     },
 
     saveVoiceRecordingAndQueue: async (blob, mime, durationSec) => {
-      const isCurrent = currentVoiceSession();
+      const demo = get().demoMode;
+      const isCurrent = currentVoiceSession(demo);
       const now = new Date().toISOString();
       const localId = crypto.randomUUID();
       const quote: Quote = {
@@ -1422,15 +1498,15 @@ export const useVelaStore = create<VelaState>((set, get) => {
         localDirty: true,
       };
 
-      const queuedOffline = !navigator.onLine;
-      const demo = get().demoMode;
+      const owner = get().contractor?.id;
+      const canSave = () => isCurrent() || (!demo && lockAfterCapture && captureOwner === owner && !!owner);
       await velaDb.transaction("rw", [velaDb.recordings, velaDb.quotes, velaDb.syncQueue, velaDb.kv], async () => {
-        if (!demo && (!await voiceOwnerMatches() || !isCurrent())) return;
+        if (!await voiceOwnerMatches() || !canSave()) throw new Error("Recording account changed.");
         await velaDb.recordings.put({ quoteLocalId: localId, blob, mime, durationSec, createdAt: Date.now() });
         await velaDb.quotes.put(quote);
-        if (!get().demoMode && queuedOffline) await addSyncItem("voice_upload", localId, {});
+        if (!demo) await addSyncItem("voice_upload", localId, {});
       });
-      await reloadFromDb(demo ? undefined : isCurrent);
+      await reloadFromDb(isCurrent);
 
       if (demo) {
         // Simulate a realistic 3-second AI build in demo mode
@@ -1470,44 +1546,28 @@ export const useVelaStore = create<VelaState>((set, get) => {
               roomId,
             },
           ];
-          await velaDb.quotes.update(localId, {
-            status: "draft_local",
-            jobTitle: "Voice quote",
-            rooms: [{ id: roomId, name: "Kitchen", privateNote: null }],
-            lineItems: demoLines,
-            totalCents: quoteTotalCents(demoLines),
-            updatedAt: new Date().toISOString(),
+          await velaDb.transaction("rw", [velaDb.kv, velaDb.quotes], async () => {
+            if (!await voiceOwnerMatches() || !isCurrent()) return;
+            await velaDb.quotes.update(localId, {
+              status: "draft_local",
+              jobTitle: "Voice quote",
+              rooms: [{ id: roomId, name: "Kitchen", privateNote: null }],
+              lineItems: demoLines,
+              totalCents: quoteTotalCents(demoLines),
+              updatedAt: new Date().toISOString(),
+            });
           });
-          await reloadFromDb();
+          if (isCurrent()) await reloadFromDb(isCurrent);
         }, 2800);
         return quote;
       }
 
-      if (queuedOffline || !await voiceOwnerMatches() || !isCurrent()) return quote;
-      let uploaded;
-      try {
-        uploaded = await api.uploadVoice(blob, mime, { clientKey: quote.clientKey });
-      } catch (error) {
-        await velaDb.transaction("rw", [velaDb.syncQueue, velaDb.quotes, velaDb.kv], async () => {
-          const current = await velaDb.quotes.get(localId);
-          if (!await voiceOwnerMatches() || current?.status !== "ai_processing" || !isCurrent()) return;
-          if (invalidRecording(error)) {
-            await velaDb.quotes.update(localId, { status: "ai_failed" });
-            return;
-          }
-          const id = await addSyncItem("voice_upload", localId, {});
-          await velaDb.syncQueue.update(id, { attempts: 1, nextRetryAt: Date.now() + RETRY_DELAYS_MS[0] });
-        });
-        await reloadFromDb(isCurrent);
-        return quote;
+      if (navigator.onLine && isCurrent()) {
+        if (syncSingleFlight) await syncSingleFlight;
+        if (isCurrent()) await get().processSyncQueue("voice");
+        if (isCurrent()) return get().quotes.find(saved => saved.localId === localId) ?? quote;
       }
-      if (!isCurrent()) return quote;
-      const ids = { serverId: uploaded.quoteId, voiceJobId: uploaded.jobId };
-      await velaDb.transaction("rw", [velaDb.quotes, velaDb.kv], async () => {
-        if (await voiceOwnerMatches() && isCurrent()) await velaDb.quotes.update(localId, ids);
-      });
-      await reloadFromDb(isCurrent).catch(() => reloadFromDb(isCurrent));
-      return { ...quote, ...ids };
+      return quote;
     },
 
     retryVoiceUpload: async (quoteLocalId) => {
@@ -1547,6 +1607,7 @@ export const useVelaStore = create<VelaState>((set, get) => {
       const { serverId, voiceJobId } = quote;
 
       let patch: Partial<Quote>;
+      let serverQuote: Record<string, unknown> | undefined;
       try {
         const status = voiceJobId ? await api.getVoiceStatus(voiceJobId, request).catch(error => {
           if (error instanceof ApiError && error.status === 404) return null;
@@ -1560,13 +1621,8 @@ export const useVelaStore = create<VelaState>((set, get) => {
           if (raw.id !== serverId || (voiceJobId && raw.voiceJobId !== voiceJobId)) return "retry";
           if (raw.status !== "draft_local" && raw.status !== "ai_failed") return "retry";
           if (raw.status === "draft_local" && !Array.isArray(raw.lineItems)) return "retry";
-          const mapped = mapServerQuoteToLocal(raw, quote);
-          patch = {
-            status: mapped.status, failureStage: mapped.failureStage, voiceJobId: mapped.voiceJobId,
-            totalCents: mapped.totalCents, lineItems: mapped.lineItems, rooms: mapped.rooms,
-            clientSentence: mapped.clientSentence, exclusions: mapped.exclusions,
-            serverRevision: mapped.serverRevision, updatedAt: mapped.updatedAt,
-          };
+          serverQuote = raw;
+          patch = { status: raw.status };
         } else if (status.status === "failed") {
           patch = { status: "ai_failed", failureStage: status.failureStage ?? "asr" };
         } else {
@@ -1594,7 +1650,8 @@ export const useVelaStore = create<VelaState>((set, get) => {
             pending.some(item => item.entityType === "voice_upload" || item.entityType === "quote_update" || item.entityType === "quote_delete")) {
           return false;
         }
-        await velaDb.quotes.update(quoteLocalId, patch);
+        if (serverQuote) await velaDb.quotes.put(mergeVoiceQuote(serverQuote, latest, pending));
+        else await velaDb.quotes.update(quoteLocalId, patch);
         if (patch.status === "draft_local") await velaDb.recordings.delete(quoteLocalId);
         return true;
       });

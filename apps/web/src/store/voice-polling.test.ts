@@ -172,8 +172,23 @@ it("retains audio after job failure and coalesces repeated offline retries", asy
   await state().processSyncQueue();
   expect(api.uploadVoice).toHaveBeenCalledTimes(2);
   expect(api.uploadVoice).toHaveBeenLastCalledWith(expect.any(Blob), audio.type, {
-    quoteServerId: quote.serverId, clientKey: quote.clientKey,
+    quoteServerId: quote.serverId, clientKey: quote.clientKey, previousJobId: quote.voiceJobId,
   }, expect.any(AbortSignal));
+  expect(await velaDb.syncQueue.count()).toBe(0);
+});
+
+it("recovers an older app's explicit retry using the failed job kept on the recording", async () => {
+  const quote = await record();
+  const id = await velaDb.syncQueue.add({
+    entityType: "voice_upload", entityLocalId: quote.localId, payloadJson: "{}", status: "dead_letter",
+    attempts: 1, nextRetryAt: 0, lastError: "Update Vela, then retry this recording in Settings.", createdAt: Date.now(),
+  });
+  vi.mocked(api.uploadVoice).mockResolvedValueOnce({ quoteId: "quote-a", jobId: "replacement" });
+  await state().retrySyncItem(id);
+  expect(api.uploadVoice).toHaveBeenLastCalledWith(expect.any(Blob), audio.type, {
+    quoteServerId: quote.serverId, clientKey: quote.clientKey, previousJobId: quote.voiceJobId,
+  }, expect.any(AbortSignal));
+  expect(await velaDb.quotes.get(quote.localId)).toMatchObject({ voiceJobId: "replacement" });
   expect(await velaDb.syncQueue.count()).toBe(0);
 });
 
@@ -190,6 +205,25 @@ it("ignores a delayed status from before retry even when the server reuses the j
   await poll;
   expect(await velaDb.quotes.get(quote.localId)).toMatchObject({ status: "ai_processing", voiceJobId: "job-a" });
   expect(await velaDb.recordings.get(quote.localId)).toBeDefined();
+});
+
+it("recovers a completed legacy retry even if its acknowledgement was lost", async () => {
+  const quote = await record();
+  const id = await velaDb.syncQueue.add({
+    entityType: "voice_upload", entityLocalId: quote.localId, payloadJson: "{}", status: "dead_letter",
+    attempts: 1, nextRetryAt: 0, lastError: "Update Vela, then retry this recording in Settings.", createdAt: Date.now(),
+  });
+  vi.mocked(api.uploadVoice).mockRejectedValueOnce(new TypeError("Lost response"));
+  const get = vi.spyOn(api, "getQuote").mockResolvedValueOnce({ quote: {
+    ...voiceDraft("quote-a", "Recovered valve", 3475), id: "quote-a", status: "draft_local", voiceJobId: "replacement",
+  } });
+  await state().retrySyncItem(id);
+  await state().retrySyncItem(id);
+  expect(get).toHaveBeenCalledTimes(1);
+  expect(await velaDb.syncQueue.count()).toBe(0);
+  expect(await velaDb.recordings.count()).toBe(0);
+  expect(state().quotes).toMatchObject([{ localId: quote.localId, status: "draft_local", totalCents: 6950 }]);
+  expect(api.uploadVoice).toHaveBeenCalledTimes(2);
 });
 
 it.each(["edit", "deletion", "logout", "account switch", "same-account sign-in"])("ignores a delayed draft after %s", async (change) => {
@@ -246,6 +280,22 @@ it.each([true, false])("recovers a completed quote only when its missing job mat
     expect(await velaDb.quotes.get(quote.localId)).toEqual(quote);
     expect(await velaDb.recordings.get(quote.localId)).toBeDefined();
   }
+});
+
+it("uses the full manually repaired quote when a retry finds its failed job superseded", async () => {
+  const quote = await record();
+  vi.mocked(api.getVoiceStatus).mockResolvedValueOnce({ status: "failed", failureStage: "mapping" })
+    .mockRejectedValueOnce(new ApiError(404, "Job not found"));
+  expect(await state().pollVoiceJob(quote.localId)).toBe("failed");
+  await state().retryVoiceUpload(quote.localId);
+  const details = { jobTitle: "Manual repair", customerName: "Example customer", privateNote: "Retain this note" };
+  vi.spyOn(api, "getQuote").mockResolvedValue({ quote: {
+    ...voiceDraft("quote-a", "Repaired valve", 3475), ...details,
+    id: quote.serverId, status: "draft_local", voiceJobId: quote.voiceJobId,
+  } });
+  expect(await state().pollVoiceJob(quote.localId)).toBe("complete");
+  expect(state().quotes).toMatchObject([{ ...details, localId: quote.localId, totalCents: 6950, localDirty: false }]);
+  expect(await velaDb.syncQueue.count()).toBe(0);
 });
 
 it.each(["manual", "scheduled"])("recovers a lost upload response on %s retry", async mode => {
